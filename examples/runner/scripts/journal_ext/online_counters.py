@@ -5,9 +5,10 @@ Usage: online_counters.py <online.json> [...]
 Sums the event counters over the given runs and fails (exit 1) when any run
 diverged from the interpreter, compared no transaction, or when any of these
 is zero: a descriptor-seeded family compile at a family's first member, a
-widening recompile, a lazy migration of an already admitted member, an
-interpreter frame while the member's artifact was compiling, a static-jump
-fallback.
+widening recompile, a lazy migration of a member from an older family
+version, interpreter execution of a member while its family artifact was
+compiling (a founder waiting for its own per-hash artifact does not count),
+a static-jump fallback.
 """
 import json
 import sys
@@ -16,7 +17,7 @@ counts = {
     "seeded_first_member_family_compile": 0,
     "recompile": 0,
     "migration": 0,
-    "interpreter_while_compiling": 0,
+    "interpreter_while_family_compiling": 0,
     "jump_fallback": 0,
 }
 bad = []
@@ -36,7 +37,9 @@ for path in sys.argv[1:]:
             counts["seeded_first_member_family_compile"] += 1
         elif k == "migration" and ev.get("detail", "").startswith("from v"):
             counts["migration"] += 1
-        elif k in counts and k != "migration":
+        elif k == "interpreter_while_compiling" and ev.get("detail", "").startswith("waiting for family"):
+            counts["interpreter_while_family_compiling"] += 1
+        elif k in ("recompile", "jump_fallback"):
             counts[k] += 1
 for k, v in counts.items():
     print(f"  {k:38s} {v}")

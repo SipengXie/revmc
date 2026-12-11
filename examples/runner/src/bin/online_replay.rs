@@ -347,9 +347,16 @@ struct CompileEventOut {
 
 #[derive(Default, Serialize)]
 struct FrameCounts {
+    /// Frames on a compiled family artifact (with a data table).
     family_native: u64,
+    /// Frames of a family member served by the founder's per-hash artifact
+    /// (a family version without table loads).
+    family_on_founder_native: u64,
     per_hash_native: u64,
-    interpreter_while_compiling: u64,
+    /// Interpreter frames while the member's family artifact compiles.
+    interpreter_while_family_compiling: u64,
+    /// Interpreter frames while the code's own per-hash artifact compiles.
+    interpreter_while_per_hash_compiling: u64,
     interpreter_not_compiled: u64,
     interpreter_create_or_empty: u64,
 }
@@ -377,9 +384,11 @@ struct Runtime {
     frames: FrameCounts,
     seed_stats: SeedStats,
     /// Interpreter frames per code this block while its artifact compiles.
-    compiling_frames: BTreeMap<B256, u64>,
+    compiling_frames: BTreeMap<(B256, String), u64>,
     tx_hit_compiling: bool,
+    tx_hit_family_compiling: bool,
     txs_with_interpreter_while_compiling: u64,
+    txs_with_interpreter_while_family_compiling: u64,
     tracing: bool,
     force_interpreter: std::collections::HashSet<B256>,
 }
@@ -657,24 +666,44 @@ impl Runtime {
             self.frames.interpreter_not_compiled += 1;
             return Route::Interpreter;
         };
+        // The newest family version the member could run on, if it is still
+        // compiling: that is what the member waits for.
+        let mut pending_family: Option<u32> = None;
         if let Some(req) = code.required_version {
             let fam = &self.families[&code.family];
             let newest_ready = (req..fam.versions.len() as u32)
                 .rev()
                 .find_map(|v| self.version_artifact(fam, v).map(|a| (v, a)));
             if let Some((v, artifact)) = newest_ready {
+                let on_founder =
+                    matches!(fam.versions[v as usize].artifact, VersionArtifact::OnFounder(_));
                 let table = self.switch_to(hash, v);
-                self.frames.family_native += 1;
+                if on_founder {
+                    self.frames.family_on_founder_native += 1;
+                } else {
+                    self.frames.family_native += 1;
+                }
                 return Route::Native { artifact, table };
             }
+            pending_family = Some(fam.versions.len() as u32 - 1);
         }
         let code = &self.codes[&hash];
         if let Some(Slot::Ready(a)) = &code.per_hash {
             self.frames.per_hash_native += 1;
             return Route::Native { artifact: Rc::clone(a), table: None };
         }
-        self.frames.interpreter_while_compiling += 1;
-        *self.compiling_frames.entry(hash).or_default() += 1;
+        let waiting_for = match pending_family {
+            Some(v) => {
+                self.frames.interpreter_while_family_compiling += 1;
+                self.tx_hit_family_compiling = true;
+                format!("family v{v}")
+            }
+            None => {
+                self.frames.interpreter_while_per_hash_compiling += 1;
+                "per_hash".to_string()
+            }
+        };
+        *self.compiling_frames.entry((hash, waiting_for)).or_default() += 1;
         self.tx_hit_compiling = true;
         Route::Interpreter
     }
@@ -729,7 +758,7 @@ impl Runtime {
     /// Block boundary: wait for every compile, publish, and unload family
     /// versions no member uses any more.
     fn end_block(&mut self) {
-        for (hash, frames) in std::mem::take(&mut self.compiling_frames) {
+        for ((hash, waiting_for), frames) in std::mem::take(&mut self.compiling_frames) {
             let code = &self.codes[&hash];
             let (fam, idx) = (code.family, code.member_index);
             self.event("interpreter_while_compiling", |e| {
@@ -737,6 +766,7 @@ impl Runtime {
                 e.code_hash = Some(format!("{hash:#x}"));
                 e.member_index = idx;
                 e.frames = Some(frames);
+                e.detail = Some(format!("waiting for {waiting_for}"));
             });
         }
         let mut done = self.pool.drain();
@@ -990,6 +1020,7 @@ struct Totals {
     tx_mismatches: u64,
     state_mismatches: u64,
     txs_with_interpreter_while_compiling: u64,
+    txs_with_interpreter_while_family_compiling: u64,
     bytecodes_admitted: usize,
     bytecodes_skipped: usize,
     events: BTreeMap<String, u64>,
@@ -1051,7 +1082,9 @@ fn main() {
         seed_stats: SeedStats::default(),
         compiling_frames: BTreeMap::new(),
         tx_hit_compiling: false,
+        tx_hit_family_compiling: false,
         txs_with_interpreter_while_compiling: 0,
+        txs_with_interpreter_while_family_compiling: 0,
         tracing: false,
         force_interpreter: args.force_interpreter.iter().copied().collect(),
     };
@@ -1100,6 +1133,7 @@ fn main() {
         let mut tx_index = 0usize;
         let (online, online_state) = run_block(&loader, |evm| {
             rt.tx_hit_compiling = false;
+            rt.tx_hit_family_compiling = false;
             // run_block skips deposits, so count positions from the tx list.
             while loader.raw_txs()[tx_index].tx_type == 0x7e {
                 tx_index += 1;
@@ -1118,6 +1152,9 @@ fn main() {
             );
             if rt.tx_hit_compiling {
                 rt.txs_with_interpreter_while_compiling += 1;
+            }
+            if rt.tx_hit_family_compiling {
+                rt.txs_with_interpreter_while_family_compiling += 1;
             }
             r
         });
@@ -1152,6 +1189,7 @@ fn main() {
     }
 
     totals.txs_with_interpreter_while_compiling = rt.txs_with_interpreter_while_compiling;
+    totals.txs_with_interpreter_while_family_compiling = rt.txs_with_interpreter_while_family_compiling;
     for e in &rt.events {
         *totals.events.entry(e.kind.to_string()).or_default() += 1;
     }
