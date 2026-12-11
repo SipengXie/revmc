@@ -201,16 +201,37 @@ enum Policy {
     /// Real descriptor (solc immutables / EIP-1167) at the first member when
     /// one exists, widening on everything else.
     DescriptorReal,
+    /// Real descriptor at the first member when one exists, conservative
+    /// rejection on everything else (no widening): isolates the descriptor's
+    /// share of DescriptorReal.
+    DescriptorOnly,
 }
 
-const POLICIES: [(Policy, &str); 6] = [
+const POLICIES: [(Policy, &str); 7] = [
     (Policy::Conservative, "conservative"),
     (Policy::Widening, "widening"),
     (Policy::Versioned, "versioned"),
     (Policy::AllVariant, "all_variant"),
     (Policy::DescriptorOracle, "descriptor_oracle"),
     (Policy::DescriptorReal, "descriptor_real"),
+    (Policy::DescriptorOnly, "descriptor_only"),
 ];
+
+/// One compile of a family artifact: the member (arrival index) whose
+/// admission triggered it and the PUSH ordinals lowered as table loads.
+#[derive(Serialize, Clone)]
+struct CompileEvent {
+    at_member: usize,
+    variant_ordinals: Vec<usize>,
+}
+
+/// Variant masks a policy compiles for one family; the explicit-mask compile
+/// path builds artifacts from exactly these ordinal lists.
+#[derive(Serialize, Clone)]
+struct PolicyVariantSets {
+    final_variant_ordinals: Vec<usize>,
+    compile_events: Vec<CompileEvent>,
+}
 
 struct FamilyReplay {
     totals: PolicyTotals,
@@ -218,6 +239,11 @@ struct FamilyReplay {
     recompile_at: Vec<usize>,
     /// Variant positions at the end of the replay.
     final_variants: usize,
+    sets: PolicyVariantSets,
+}
+
+fn variant_ordinals(baked: &[Option<U256>]) -> Vec<usize> {
+    baked.iter().enumerate().filter(|(_, b)| b.is_none()).map(|(k, _)| k).collect()
 }
 
 /// Replay one family. `vals[m][k]` is member m's value at PUSH ordinal k;
@@ -238,12 +264,13 @@ fn replay_family(
     let mut formed = false;
     let mut founder: Option<usize> = None;
     let mut admitted_members = 0usize; // members currently served by the shared artifact
+    let mut compile_events = Vec::new();
 
     for (m, v) in vals.iter().enumerate() {
         if !formed {
             let seeded: Option<&[bool]> = match policy {
                 Policy::DescriptorOracle => Some(hindsight),
-                Policy::DescriptorReal => seed,
+                Policy::DescriptorReal | Policy::DescriptorOnly => seed,
                 _ => None,
             };
             match (seeded, founder) {
@@ -254,6 +281,7 @@ fn replay_family(
                         .collect();
                     formed = true;
                     t.family_compiles += 1;
+                    compile_events.push(CompileEvent { at_member: m, variant_ordinals: variant_ordinals(&baked) });
                     admitted_members = 1;
                     t.admitted_by_table += 1;
                     continue;
@@ -283,6 +311,7 @@ fn replay_family(
                     // with at least one table load needs a new artifact.
                     if baked.iter().any(|b| b.is_none()) {
                         t.family_compiles += 1;
+                        compile_events.push(CompileEvent { at_member: m, variant_ordinals: variant_ordinals(&baked) });
                     }
                     // Founder and second member both run the shared artifact.
                     admitted_members = 2;
@@ -304,7 +333,7 @@ fn replay_family(
             continue;
         }
         match policy {
-            Policy::Conservative | Policy::AllVariant | Policy::DescriptorOracle => {
+            Policy::Conservative | Policy::AllVariant | Policy::DescriptorOracle | Policy::DescriptorOnly => {
                 // AllVariant and the oracle only bake jump targets (handled
                 // above) or hindsight-invariant positions, which never
                 // mismatch; a mismatch here is a conservative rejection.
@@ -316,6 +345,7 @@ fn replay_family(
                 }
                 t.recompiles += 1;
                 t.family_compiles += 1;
+                compile_events.push(CompileEvent { at_member: m, variant_ordinals: variant_ordinals(&baked) });
                 recompile_at.push(m);
                 if policy != Policy::Versioned {
                     t.tables_rebuilt += admitted_members;
@@ -325,9 +355,15 @@ fn replay_family(
             }
         }
     }
-    let final_variants = if formed { baked.iter().filter(|b| b.is_none()).count() } else { 0 };
+    let final_variant_ordinals = if formed { variant_ordinals(&baked) } else { Vec::new() };
+    let final_variants = final_variant_ordinals.len();
     t.table_positions = final_variants;
-    FamilyReplay { totals: t, recompile_at, final_variants }
+    FamilyReplay {
+        totals: t,
+        recompile_at,
+        final_variants,
+        sets: PolicyVariantSets { final_variant_ordinals, compile_events },
+    }
 }
 
 #[derive(Serialize)]
@@ -358,6 +394,8 @@ struct FamilyOut {
     widening_recompile_at: Vec<usize>,
     widening_final_variants: usize,
     per_policy: HashMap<String, PolicyTotals>,
+    /// Per policy: final variant ordinals and every compile's ordinals.
+    variant_sets: std::collections::BTreeMap<String, PolicyVariantSets>,
     variant_pushes: Vec<VariantPush>,
     members: Vec<MemberOut>,
 }
@@ -443,6 +481,7 @@ fn main() {
         });
 
         let mut per_policy = HashMap::new();
+        let mut variant_sets = std::collections::BTreeMap::new();
         let mut widening_at = Vec::new();
         let mut widening_final = 0;
         for (p, name) in POLICIES {
@@ -458,6 +497,7 @@ fn main() {
                 hist[n] += 1;
             }
             per_policy.insert(name.to_string(), r.totals);
+            variant_sets.insert(name.to_string(), r.sets);
         }
 
         let variant_pushes: Vec<VariantPush> = (0..skip.len())
@@ -477,6 +517,7 @@ fn main() {
             widening_recompile_at: widening_at,
             widening_final_variants: widening_final,
             per_policy,
+            variant_sets,
             variant_pushes,
             members: members
                 .iter()
