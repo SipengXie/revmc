@@ -112,7 +112,10 @@ fn collect_arrivals(bench_dir: &Path, start: u64, count: u64, addr_cap: usize) -
                 addresses: Vec::new(),
             });
         }
-        for (addr, acct) in &snapshot.accounts {
+        // Sorted so the capped address list is the same on every run.
+        let mut accounts: Vec<_> = snapshot.accounts.iter().collect();
+        accounts.sort_unstable_by_key(|(addr, _)| **addr);
+        for (addr, acct) in accounts {
             let Some(info) = &acct.info else { continue };
             if let Some(a) = all.get_mut(&info.code_hash) {
                 if a.addresses.len() < addr_cap && !a.addresses.contains(addr) {
