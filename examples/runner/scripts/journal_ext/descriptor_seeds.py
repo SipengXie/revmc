@@ -5,9 +5,17 @@ set of PUSH opcode byte offsets that solc's immutableReferences mark
 (start - 1 for each 32-byte reference). EIP-1167 families get their single
 PUSH20 offset. Families without a descriptor are absent from the file.
 """
-import json, sys
+import argparse, json
 from pathlib import Path
-replay, coverage, cache, out = sys.argv[1:5]
+
+ap = argparse.ArgumentParser()
+ap.add_argument("replay")
+ap.add_argument("coverage")
+ap.add_argument("cache")
+ap.add_argument("out")
+ap.add_argument("--chain-id", type=int, required=True)
+args = ap.parse_args()
+replay, coverage, cache, out = args.replay, args.coverage, args.cache, args.out
 R = {f["skel_hash"]: f for f in json.load(open(replay))["families_detail"]}
 C = json.load(open(coverage))["families"]
 seeds = {}
@@ -18,7 +26,7 @@ for r in C:
         continue
     if not r["verified"]:
         continue
-    d = json.load(open(Path(cache) / f"8453_{r['address']}.json"))
+    d = json.load(open(Path(cache) / f"{args.chain_id}_{r['address']}.json"))
     refs = d["runtimeBytecode"].get("immutableReferences") or {}
     offs = sorted({x["start"] - 1 for lst in refs.values() for x in lst})
     seeds[r["skel_hash"]] = {"source": "solc", "offsets": offs}

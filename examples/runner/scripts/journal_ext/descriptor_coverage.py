@@ -17,7 +17,7 @@ from pathlib import Path
 
 ap = argparse.ArgumentParser()
 ap.add_argument("replay_json")
-ap.add_argument("--chain-id", type=int, default=8453)
+ap.add_argument("--chain-id", type=int, required=True)
 ap.add_argument("--cache", default=str(Path(__file__).resolve().parent / "sourcify_cache"))
 ap.add_argument("--out", required=True)
 ap.add_argument("--max-addresses", type=int, default=3, help="member addresses tried per family")
@@ -32,7 +32,7 @@ def fetch(addr):
     if f.exists():
         return json.loads(f.read_text())
     req = urllib.request.Request(API.format(chain=args.chain_id, addr=addr),
-                                 headers={"User-Agent": "skelot-descriptor-coverage/1"})
+                                 headers={"User-Agent": "coverage-client/1"})
     try:
         with urllib.request.urlopen(req, timeout=30) as r:
             d = json.load(r)
