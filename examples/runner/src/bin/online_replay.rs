@@ -89,8 +89,9 @@ struct Args {
     cache_dir: String,
     #[arg(long)]
     out: String,
-    /// Print every frame's code hash and route for one transaction
-    /// (`<block>:<tx index>`) of the online pass.
+    /// Trace one transaction (`<block>:<tx index>`) of the online pass: every
+    /// frame's code hash, route, gas limit and exit gas, plus pc, opcode and
+    /// gas left of each instruction run on the interpreter.
     #[arg(long)]
     trace_tx: Option<String>,
     /// Diagnostic: always run these code hashes on the interpreter
@@ -850,24 +851,105 @@ impl Handler for OnlineHandler<'_> {
         evm: &mut Self::Evm,
         first_frame_input: revm::interpreter::interpreter_action::FrameInit,
     ) -> Result<FrameResult, Self::Error> {
+        if self.rt.tracing {
+            trace_frame_init(&first_frame_input);
+        }
         let res = evm.frame_init(first_frame_input)?;
         if let ItemOrResult::Result(frame_result) = res {
+            if self.rt.tracing {
+                trace_frame_result(&frame_result);
+            }
             return Ok(frame_result);
         }
         loop {
             let call_or_result = self.run_frame(evm)?;
             let result = match call_or_result {
-                ItemOrResult::Item(init) => match evm.frame_init(init)? {
-                    ItemOrResult::Item(_) => continue,
-                    ItemOrResult::Result(result) => result,
-                },
+                ItemOrResult::Item(init) => {
+                    if self.rt.tracing {
+                        trace_frame_init(&init);
+                    }
+                    match evm.frame_init(init)? {
+                        ItemOrResult::Item(_) => continue,
+                        ItemOrResult::Result(result) => result,
+                    }
+                }
                 ItemOrResult::Result(result) => result,
             };
+            if self.rt.tracing {
+                trace_frame_result(&result);
+            }
             if let Some(result) = evm.frame_return_result(result)? {
                 return Ok(result);
             }
         }
     }
+}
+
+/// `--trace-tx`: one line per frame entry (depth, target, gas limit) and
+/// exit (result, gas spent and left), to align a divergence with a
+/// mainnet call trace.
+fn trace_frame_init(init: &revm::interpreter::interpreter_action::FrameInit) {
+    use revm::interpreter::interpreter_action::{CallInput, FrameInput};
+    match &init.frame_input {
+        FrameInput::Call(c) => {
+            let input = match &c.input {
+                CallInput::Bytes(b) => format!("0x{}", hex::encode(&b[..b.len().min(4)])),
+                CallInput::SharedBuffer(r) => format!("shared {} B", r.len()),
+            };
+            eprintln!(
+                "  frame> depth {} {:?} to {} gas_limit {} input {input}",
+                init.depth, c.scheme, c.target_address, c.gas_limit
+            );
+        }
+        FrameInput::Create(c) => {
+            eprintln!("  frame> depth {} create gas_limit {}", init.depth, c.gas_limit)
+        }
+        FrameInput::Empty => eprintln!("  frame> depth {} empty", init.depth),
+    }
+}
+
+/// `--trace-tx`, interpreter frames: run step by step and print pc, opcode
+/// and gas left before each instruction (geth `structLogs` order).
+fn trace_interpreter_frame(
+    evm: &mut BenchEvm,
+    depth: usize,
+) -> Result<ItemOrResult<revm::interpreter::interpreter_action::FrameInit, FrameResult>, BenchError> {
+    use revm::handler::instructions::InstructionProvider;
+    use revm::interpreter::interpreter_types::{Jumps, LoopControl};
+    let (ctx, frame_stack, instructions) = (&mut evm.0.ctx, &mut evm.0.frame_stack, &mut evm.0.instruction);
+    let frame = frame_stack.get();
+    let table = instructions.instruction_table();
+    while frame.interpreter.bytecode.is_not_end() {
+        eprintln!(
+            "  step depth {depth} pc {} op {:#04x} gas {}",
+            frame.interpreter.bytecode.pc(),
+            frame.interpreter.bytecode.opcode(),
+            frame.interpreter.gas.remaining()
+        );
+        frame.interpreter.step(table, ctx);
+    }
+    let action = frame.interpreter.take_next_action();
+    let result = frame.process_next_action::<_, BenchError>(ctx, action).inspect(|i| {
+        if i.is_result() {
+            frame.set_finished(true);
+        }
+    })?;
+    Ok(result)
+}
+
+fn trace_frame_result(result: &FrameResult) {
+    let r = match result {
+        FrameResult::Call(o) => &o.result,
+        FrameResult::Create(o) => &o.result,
+    };
+    eprintln!(
+        "  frame< {:?} spent {} remaining {} refunded {} output {} B",
+        r.result,
+        r.gas.spent(),
+        r.gas.remaining(),
+        r.gas.refunded(),
+        r.output.len()
+    );
 }
 
 impl OnlineHandler<'_> {
@@ -918,6 +1000,9 @@ impl OnlineHandler<'_> {
         match route {
             Route::Interpreter => {
                 drop((ctx, frame_stack));
+                if self.rt.tracing {
+                    return trace_interpreter_frame(evm, depth);
+                }
                 Ok(evm.frame_run()?)
             }
             Route::Native { artifact, table } => {
