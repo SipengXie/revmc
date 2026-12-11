@@ -115,6 +115,12 @@ struct Cli {
     /// window split (halves, quartiles, sliding) becomes offline work.
     #[arg(long)]
     per_block_out: Option<String>,
+    /// Write every round-0 transaction outcome as TSV
+    /// (mode \t block \t position among the block's executed transactions
+    /// \t success 0/1 \t gas used), so single-arm runs can be compared
+    /// transaction by transaction.
+    #[arg(long)]
+    outcomes_out: Option<String>,
     /// Variant-set file (`skelot-variant-sets/1`). With `--variant-label`,
     /// families are classified by that label's explicit masks: the registry
     /// is built as `skeleton_registry_full_<mode>_<label>.bin` (or, with
@@ -483,14 +489,21 @@ fn main() {
         tx_count: u64,
         success_count: u64,
         total_gas: u64,
+        /// (block, position, success, gas), kept only for --outcomes-out.
+        outcomes: Vec<(u64, u32, bool, u64)>,
     }
     impl ArmStats {
-        fn absorb_round0(&mut self, results: &[(bool, u64)]) {
+        fn absorb_round0(&mut self, block: u64, results: &[(bool, u64)], keep: bool) {
             self.tx_count += results.len() as u64;
             self.success_count += results.iter().filter(|(ok, _)| *ok).count() as u64;
             self.total_gas += results.iter().map(|(_, g)| *g).sum::<u64>();
+            if keep {
+                self.outcomes
+                    .extend(results.iter().enumerate().map(|(i, &(ok, g))| (block, i as u32, ok, g)));
+            }
         }
     }
+    let keep_outcomes = cli.outcomes_out.is_some();
     let mut ph_arm = ArmStats::default();
     let mut sk_arm = ArmStats::default();
     let mut int_arm = ArmStats::default();
@@ -582,7 +595,7 @@ fn main() {
                     });
                 ph_arm.exec_wall_s += exec_dur.as_secs_f64();
                 if round_idx == 0 {
-                    ph_arm.absorb_round0(&results);
+                    ph_arm.absorb_round0(block, &results, keep_outcomes);
                 }
                 for (hash, dur) in &handler.timings {
                     per_hash_samples.entry(*hash).or_default().push((
@@ -639,7 +652,7 @@ fn main() {
                     });
                 sk_arm.exec_wall_s += exec_dur.as_secs_f64();
                 if round_idx == 0 {
-                    sk_arm.absorb_round0(&results);
+                    sk_arm.absorb_round0(block, &results, keep_outcomes);
                 }
                 for (hash, dur) in &handler.timings {
                     skeleton_samples.entry(*hash).or_default().push((
@@ -690,7 +703,7 @@ fn main() {
                     });
                 int_arm.exec_wall_s += exec_dur.as_secs_f64();
                 if round_idx == 0 {
-                    int_arm.absorb_round0(&results);
+                    int_arm.absorb_round0(block, &results, keep_outcomes);
                 }
                 for (hash, dur) in &handler.timings {
                     interpreter_samples.entry(*hash).or_default().push((
@@ -931,6 +944,22 @@ fn main() {
             }
         }
         println!("  per-block samples written: {rows} rows -> {pb_path}");
+    }
+
+    if let Some(path) = &cli.outcomes_out {
+        use std::io::Write;
+        let mut f = std::io::BufWriter::new(
+            std::fs::File::create(path).unwrap_or_else(|e| panic!("create {path}: {e}")),
+        );
+        let mut rows = 0usize;
+        for (label, arm) in [("per_hash", &ph_arm), ("skelot", &sk_arm), ("interpreter", &int_arm)] {
+            for (block, i, ok, gas) in &arm.outcomes {
+                writeln!(f, "{label}\t{block}\t{i}\t{}\t{gas}", u8::from(*ok)).expect("write outcome row");
+                rows += 1;
+            }
+        }
+        f.flush().expect("flush outcomes");
+        println!("  transaction outcomes written: {rows} rows -> {path}");
     }
 
     // Per-mode reports: unconditional, so single-arm runs keep their wall
