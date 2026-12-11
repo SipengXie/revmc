@@ -302,7 +302,7 @@ fn main() {
         };
         let path = PathBuf::from(out);
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).ok();
+            std::fs::create_dir_all(parent).unwrap_or_else(|e| panic!("create_dir_all {:?}: {e}", parent));
         }
         std::fs::write(&path, serde_json::to_vec_pretty(&output).expect("serialize")).expect("write out");
         eprintln!("wrote {}", path.display());

@@ -133,7 +133,7 @@ fn compile_skeleton_to_cache(
     artifacts: &SkeletonCacheArtifacts,
 ) -> Result<(), String> {
     if let Some(parent) = artifacts.object.parent() {
-        std::fs::create_dir_all(parent).ok();
+        std::fs::create_dir_all(parent).unwrap_or_else(|e| panic!("create_dir_all {:?}: {e}", parent));
     }
     let context = Box::leak(Box::new(revmc::llvm::inkwell::context::Context::create()));
     let backend =
@@ -158,7 +158,7 @@ fn compile_skeleton_pgo(
     profile: &BranchProfile,
 ) -> Result<(), String> {
     if let Some(parent) = artifacts.object.parent() {
-        std::fs::create_dir_all(parent).ok();
+        std::fs::create_dir_all(parent).unwrap_or_else(|e| panic!("create_dir_all {:?}: {e}", parent));
     }
     let context = Box::leak(Box::new(revmc::llvm::inkwell::context::Context::create()));
     let backend =

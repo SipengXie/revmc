@@ -125,7 +125,7 @@ pub fn registry_path(cache_dir: &Path) -> PathBuf {
 }
 
 pub fn save_registry(cache_dir: &Path, registry: &SkeletonRegistry) {
-    std::fs::create_dir_all(cache_dir).ok();
+    std::fs::create_dir_all(cache_dir).unwrap_or_else(|e| panic!("create_dir_all {:?}: {e}", cache_dir));
     let data = bincode::serialize(registry).expect("serialize registry");
     std::fs::write(registry_path(cache_dir), data).expect("write registry");
 }
@@ -156,7 +156,7 @@ pub fn compile_skeleton_to_cache(
     artifacts: &SkeletonCacheArtifacts,
 ) -> Result<(), String> {
     if let Some(parent) = artifacts.object.parent() {
-        std::fs::create_dir_all(parent).ok();
+        std::fs::create_dir_all(parent).unwrap_or_else(|e| panic!("create_dir_all {:?}: {e}", parent));
     }
     let context = Box::leak(Box::new(revmc::llvm::inkwell::context::Context::create()));
     let backend =

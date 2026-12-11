@@ -56,7 +56,7 @@ fn compile_contract_to_cache(
     artifacts: &CacheArtifacts,
 ) -> Result<(), String> {
     if let Some(parent) = artifacts.object.parent() {
-        std::fs::create_dir_all(parent).ok();
+        std::fs::create_dir_all(parent).unwrap_or_else(|e| panic!("create_dir_all {:?}: {e}", parent));
     }
     let context = Box::leak(Box::new(revmc::llvm::inkwell::context::Context::create()));
     let backend =
@@ -93,7 +93,7 @@ pub fn compile_all_contracts_with_cache(
     opt: OptimizationLevel,
     cache_dir: &Path,
 ) -> CompiledContracts {
-    std::fs::create_dir_all(cache_dir).ok();
+    std::fs::create_dir_all(cache_dir).unwrap_or_else(|e| panic!("create_dir_all {:?}: {e}", cache_dir));
 
     let mut contracts: Vec<(B256, &Bytecode)> = code_values
         .iter()

@@ -147,7 +147,7 @@ fn main() {
         args.threads
     };
     let cache_dir = PathBuf::from(&args.cache_dir);
-    std::fs::create_dir_all(&cache_dir).ok();
+    std::fs::create_dir_all(&cache_dir).unwrap_or_else(|e| panic!("create_dir_all {:?}: {e}", &cache_dir));
 
     // Deduplicate by code_hash
     let mut contracts: HashMap<B256, Vec<u8>> = HashMap::new();

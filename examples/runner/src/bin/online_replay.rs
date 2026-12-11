@@ -1212,7 +1212,7 @@ fn main() {
         events,
     };
     if let Some(parent) = Path::new(&args.out).parent() {
-        std::fs::create_dir_all(parent).ok();
+        std::fs::create_dir_all(parent).unwrap_or_else(|e| panic!("create_dir_all {:?}: {e}", parent));
     }
     std::fs::write(&args.out, serde_json::to_vec_pretty(&out).unwrap()).expect("write --out");
     println!(

@@ -84,7 +84,7 @@ fn compile_contract_to_cache(
     artifacts: &CacheArtifacts,
 ) -> Result<(), String> {
     if let Some(parent) = artifacts.object.parent() {
-        std::fs::create_dir_all(parent).ok();
+        std::fs::create_dir_all(parent).unwrap_or_else(|e| panic!("create_dir_all {:?}: {e}", parent));
     }
     let context = Box::leak(Box::new(revmc::llvm::inkwell::context::Context::create()));
     let backend =
@@ -226,7 +226,7 @@ fn main() {
     println!("  Total unique bytecodes: {}\n", all_codes.len());
 
     // ── Phase 2: Filter cached & empty, prepare compilation list ────────
-    std::fs::create_dir_all(cache_dir).ok();
+    std::fs::create_dir_all(cache_dir).unwrap_or_else(|e| panic!("create_dir_all {:?}: {e}", cache_dir));
     let mut to_compile: Vec<(B256, Bytecode)> = Vec::new();
     let mut cached = 0usize;
     let mut empty = 0usize;

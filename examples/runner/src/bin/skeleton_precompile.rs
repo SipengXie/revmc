@@ -108,7 +108,7 @@ fn compile_per_hash(
     opt: OptimizationLevel,
 ) -> Result<(), String> {
     if let Some(parent) = obj.parent() {
-        std::fs::create_dir_all(parent).ok();
+        std::fs::create_dir_all(parent).unwrap_or_else(|e| panic!("create_dir_all {:?}: {e}", parent));
     }
     let context = Box::leak(Box::new(revmc::llvm::inkwell::context::Context::create()));
     let backend = EvmLlvmBackend::new(context, true, opt)
@@ -149,7 +149,7 @@ fn compile_skeleton(
     opt: OptimizationLevel,
 ) -> Result<(), String> {
     if let Some(parent) = obj.parent() {
-        std::fs::create_dir_all(parent).ok();
+        std::fs::create_dir_all(parent).unwrap_or_else(|e| panic!("create_dir_all {:?}: {e}", parent));
     }
     let context = Box::leak(Box::new(revmc::llvm::inkwell::context::Context::create()));
     let backend = EvmLlvmBackend::new(context, true, opt)
@@ -332,7 +332,7 @@ fn main() {
     println!("  Grouped in {:.1}s\n", t1.elapsed().as_secs_f64());
 
     // ── Phase 3: Filter cached, prepare compile lists ───────────────────
-    std::fs::create_dir_all(&cache_dir).ok();
+    std::fs::create_dir_all(&cache_dir).unwrap_or_else(|e| panic!("create_dir_all {:?}: {e}", &cache_dir));
 
     // Singletons: check per-hash cache
     let mut singleton_to_compile: Vec<(B256, Vec<u8>)> = Vec::new();

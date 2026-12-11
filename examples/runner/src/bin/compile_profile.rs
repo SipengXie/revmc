@@ -40,7 +40,7 @@ struct CacheSnapshot {
 fn main() {
     let bench_dir = Path::new("/home/ubuntu/sipeng/bench_data_base");
     let cache_dir = Path::new("/tmp/compile_profile_cache");
-    std::fs::create_dir_all(cache_dir).ok();
+    std::fs::create_dir_all(cache_dir).unwrap_or_else(|e| panic!("create_dir_all {:?}: {e}", cache_dir));
     let opt = OptimizationLevel::Aggressive;
 
     // Load contracts from first block

@@ -192,7 +192,7 @@ pub fn compile_per_hash(
     opt: OptimizationLevel,
 ) -> Result<(), String> {
     if let Some(parent) = obj.parent() {
-        std::fs::create_dir_all(parent).ok();
+        std::fs::create_dir_all(parent).unwrap_or_else(|e| panic!("create_dir_all {:?}: {e}", parent));
     }
     let ctx_ptr = Box::into_raw(Box::new(revmc::llvm::inkwell::context::Context::create()));
     let result = (|| {
@@ -250,7 +250,7 @@ pub fn compile_skeleton_group(
     opt: OptimizationLevel,
 ) -> Result<(), String> {
     if let Some(parent) = obj.parent() {
-        std::fs::create_dir_all(parent).ok();
+        std::fs::create_dir_all(parent).unwrap_or_else(|e| panic!("create_dir_all {:?}: {e}", parent));
     }
     let ctx_ptr = Box::into_raw(Box::new(revmc::llvm::inkwell::context::Context::create()));
     let result = (|| {

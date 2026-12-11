@@ -258,7 +258,7 @@ impl UnitSidecar {
     fn open(out: &str) -> Self {
         let path = format!("{out}.units.jsonl");
         if let Some(parent) = Path::new(&path).parent() {
-            fs::create_dir_all(parent).ok();
+            fs::create_dir_all(parent).unwrap_or_else(|e| panic!("create_dir_all {:?}: {e}", parent));
         }
         match fs::OpenOptions::new().create(true).append(true).open(&path) {
             Ok(f) => Self(Some(std::sync::Mutex::new(f))),
@@ -286,7 +286,7 @@ impl UnitSidecar {
 fn append_record_now(out: &str, record: CompileRecord) {
     let out_path = PathBuf::from(out);
     if let Some(parent) = out_path.parent() {
-        fs::create_dir_all(parent).ok();
+        fs::create_dir_all(parent).unwrap_or_else(|e| panic!("create_dir_all {:?}: {e}", parent));
     }
     let mut all: CompileBenchOut = if out_path.exists() {
         serde_json::from_slice(&fs::read(&out_path).expect("read out"))
@@ -668,7 +668,7 @@ fn main() {
 
     if matches!(args.mode, RunMode::PerHash | RunMode::Both) {
         let ph_cache = cache_dir.join("per_hash");
-        fs::create_dir_all(&ph_cache).ok();
+        fs::create_dir_all(&ph_cache).unwrap_or_else(|e| panic!("create_dir_all {:?}: {e}", &ph_cache));
         let (items, total) =
             run_per_hash(&contracts, &ph_cache, args.threads, args.resume, &sidecar);
         let total_o: u64 = items.iter().map(|(_, _, s)| *s).sum();
@@ -713,7 +713,7 @@ fn main() {
         };
         for (sk_cache, classify) in arms {
             eprintln!("  skeleton arm: {} -> {}", classify.classify_tag(), sk_cache.display());
-            fs::create_dir_all(&sk_cache).ok();
+            fs::create_dir_all(&sk_cache).unwrap_or_else(|e| panic!("create_dir_all {:?}: {e}", &sk_cache));
             let run = run_skeleton(
                 &contracts,
                 &sk_cache,

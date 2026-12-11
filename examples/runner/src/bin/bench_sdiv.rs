@@ -216,7 +216,7 @@ impl Fixture {
         // Dump assembly to /tmp/jit_dump/ if REVMC_DUMP=1
         if std::env::var("REVMC_DUMP").is_ok() {
             let dump_dir = std::path::PathBuf::from("/tmp/jit_dump");
-            std::fs::create_dir_all(&dump_dir).ok();
+            std::fs::create_dir_all(&dump_dir).unwrap_or_else(|e| panic!("create_dir_all {:?}: {e}", &dump_dir));
             compiler.set_dump_to(Some(dump_dir));
         }
 
