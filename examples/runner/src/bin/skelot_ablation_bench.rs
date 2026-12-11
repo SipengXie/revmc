@@ -401,6 +401,7 @@ fn compile_skeleton_mode(
     let num_skip_logic_preserved = match mode {
         ClassifyMode::ForceAllVariant => num_invariant,
         ClassifyMode::Auto => 0,
+        ClassifyMode::Explicit => unreachable!("the ablation compiles Auto and ForceAllVariant only"),
     };
     Ok((
         CompileMetrics {
