@@ -383,6 +383,39 @@ mod tests {
     }
 
     #[test]
+    fn real_static_jump_divergence_falls_back_to_per_hash() {
+        // The one Base family (0ec92b5d1a2b3c7b, blocks 38004930..38014930)
+        // whose members differ at a PUSH feeding a static jump. Arrival
+        // order from arrival_replay: 0e1168d0.. (block 38005243),
+        // f6ac0a06.. (38006967), 01da7045.. (38010481). arrival_replay's
+        // widening policy compiles the family at member 1 with ordinals
+        // [383, 385, 753, 755] and sends member 2 to per-hash.
+        let fixture = include_str!("../testdata/skel_0ec92b5d1a2b3c7b.txt");
+        let member = |prefix: &str| -> Vec<u8> {
+            let line = fixture.lines().find(|l| l.starts_with(prefix)).unwrap();
+            let full = alloy_primitives::hex::decode(line.split_whitespace().nth(1).unwrap()).unwrap();
+            crate::emse::bytecode_view(&full, crate::emse::SkeletonMode::Emse).to_vec()
+        };
+        let arrivals = [member("0e1168d0"), member("f6ac0a06"), member("01da7045")];
+        let mut fam = FamilyAdmission::new(0x0ec9, OnlinePolicy::Widening, &arrivals[0], None);
+        assert!(matches!(fam.admit(&arrivals[0]).unwrap(), MemberOutcome::Founder));
+        match fam.admit(&arrivals[1]).unwrap() {
+            MemberOutcome::FamilyCompile { descriptor, .. } => {
+                assert_eq!(descriptor.variant_positions(), &[383, 385, 753, 755])
+            }
+            o => panic!("member 1: unexpected {}", outcome_name(&o)),
+        }
+        match fam.admit(&arrivals[2]).unwrap() {
+            MemberOutcome::JumpFallback { push_ordinals } => {
+                assert!(!push_ordinals.is_empty());
+                assert!(push_ordinals.iter().all(|&k| fam.skip_mask()[k as usize]));
+            }
+            o => panic!("member 2: unexpected {}", outcome_name(&o)),
+        }
+        assert_eq!(fam.current().unwrap().family_version(), 0, "a fallback must not widen");
+    }
+
+    #[test]
     fn widening_sequence_grows_the_variant_set_and_bumps_the_version() {
         let m = [plain(1, 2, 3), plain(1, 9, 3), plain(1, 8, 3), plain(5, 7, 3)];
         let mut fam = FamilyAdmission::new(7, OnlinePolicy::Widening, &m[0], None);
