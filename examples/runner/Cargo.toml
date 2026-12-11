@@ -22,7 +22,7 @@ revmc-builtins = { workspace = true, default-features = false }
 revmc-context = { workspace = true, default-features = false }
 
 revm = { workspace = true, default-features = false, features = ["std", "serde"] }
-op-revm = { git = "https://github.com/SipengXie2024/skelot-revm", rev = "db2ea6755d1d1b235843b7e9894160a0022f949b", default-features = false, features = ["std"] }
+op-revm = { git = "https://github.com/SipengXie2024/skelot-revm", rev = "b903eddad4dee33fe18bff65e102ebbb08a20cec", default-features = false, features = ["std"] }
 
 # Used by jsonl_bench / bin_bench binaries
 revmc = { workspace = true, features = ["llvm-prefer-dynamic"] }
