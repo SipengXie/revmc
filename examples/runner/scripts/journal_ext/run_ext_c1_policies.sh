@@ -6,6 +6,9 @@
 # artifacts do not depend on the mask: they are symlinked from the sorted
 # cache into every label directory first (as the 8/21 all-variant launch
 # did) so --resume skips them and excludes them from timing records.
+# skelot_compile_bench refuses a second record for the same (scope, mode)
+# in --out: a rerun with the same --out panics at the first record. Move
+# the old JSON aside first; the artifact cache stays valid for --resume.
 source "$(dirname "$0")/ext_common.sh"
 ext_begin c1_policies
 
