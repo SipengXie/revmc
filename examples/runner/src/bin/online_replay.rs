@@ -1,0 +1,1090 @@
+//! Online family admission, end to end on real blocks.
+//!
+//! Feeds the corpus block by block. At the start of a block, every bytecode
+//! seen for the first time (in the block's state snapshot, sorted by code
+//! hash, the order `arrival_replay` uses) is admitted under the chosen policy
+//! (`revmc::widen::FamilyAdmission`): per-hash compile for a family's first
+//! member, a family artifact compile at the second member (or at the first
+//! when a reuse descriptor seeds it), a table build for a matching member,
+//! a widening recompile for a member that differs at baked positions, and a
+//! per-hash compile for a member whose static-jump PUSH differs.
+//!
+//! Compiles run on background threads. A finished artifact is published at
+//! the next block boundary: before block b+1 starts, the driver waits for
+//! every compile enqueued so far and loads the results. Until then, a member
+//! whose artifact is still compiling runs on the interpreter (counted). A
+//! member admitted under an older family version keeps that artifact until
+//! its next call after a newer version is published; that call rebuilds its
+//! table for the new layout and switches the artifact (lazy migration). An
+//! artifact version is unloaded once no member uses it.
+//!
+//! Every block also runs on the plain interpreter; every transaction result
+//! and the block's final state must match byte for byte, or the run aborts.
+
+#[path = "../bin_common.rs"]
+#[allow(dead_code)]
+mod bin_common;
+
+#[path = "../skelot_common.rs"]
+#[allow(dead_code)]
+mod skelot_common;
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use clap::Parser;
+use op_revm::transaction::OpTransaction;
+use op_revm::{DefaultOp, OpHaltReason};
+use revm::context_interface::result::ExecutionResult;
+use revm::context_interface::{ContextTr, JournalTr};
+use revm::database::EmptyDB;
+use revm::handler::{EvmTr, FrameResult, Handler, ItemOrResult};
+use revm::primitives::B256;
+use revm::state::EvmState;
+use revmc::emse::{bytecode_view, skeleton_bytes, tail_can_fall_through, SkeletonMode};
+use revmc::skeleton::{push_opcode_offsets, SkeletonVariance};
+use revmc::skeleton_admission::{check_admission, AdmissionDescriptor, DescriptorSource};
+use revmc::widen::{FamilyAdmission, MemberOutcome, OnlinePolicy, Seed};
+use revmc::OptimizationLevel;
+use revmc_builtins as _;
+use revmc_context::{EvmCompilerFn, RawEvmCompilerFn};
+use serde::Serialize;
+
+use bin_common::{build_op_cfg, build_op_tx, BenchError, BenchEvm, BinLoader, NativeHandler, OpCtx};
+use skelot_common::{
+    compile_per_hash, compile_skeleton_group, hash_bytes, per_hash_paths, should_skip_bytes,
+    skeleton_paths,
+};
+
+const OPT: OptimizationLevel = OptimizationLevel::Aggressive;
+
+#[derive(Parser)]
+#[command(name = "online_replay")]
+struct Args {
+    #[arg(long)]
+    bench_dir: String,
+    #[arg(long, default_value_t = 38004930)]
+    start_block: u64,
+    #[arg(long, default_value_t = 10000)]
+    block_count: u64,
+    #[arg(long)]
+    skeleton_mode: SkeletonMode,
+    /// descriptor_real | widening | conservative
+    #[arg(long)]
+    policy: OnlinePolicy,
+    /// Reuse-descriptor seeds (descriptor_real only): JSON
+    /// `{skel_hash: {source: solc|clone, offsets: [PUSH opcode byte offsets in the EMSE view]}}`.
+    #[arg(long)]
+    seed: Option<String>,
+    #[arg(long, default_value_t = 1)]
+    compile_threads: usize,
+    /// Artifact cache: `per_hash/` (keyed by code hash; existing artifacts
+    /// are reused) and `skelot_<mode>_online_<policy>/` (keyed by family and
+    /// version, reused only when the stored layout matches).
+    #[arg(long)]
+    cache_dir: String,
+    #[arg(long)]
+    out: String,
+}
+
+#[derive(serde::Deserialize)]
+struct SeedJson {
+    source: String,
+    offsets: Vec<usize>,
+}
+
+// ── Artifacts and the compile pool ─────────────────────────────────────────
+
+struct Loaded {
+    f: EvmCompilerFn,
+    _lib: libloading::Library,
+}
+
+fn load_artifact(lib: &Path, symbol: &str) -> Rc<Loaded> {
+    let library = unsafe { libloading::Library::new(lib) }
+        .unwrap_or_else(|e| panic!("dlopen {}: {e}", lib.display()));
+    let raw = unsafe { library.get::<RawEvmCompilerFn>(symbol.as_bytes()) }
+        .map(|s| *s)
+        .unwrap_or_else(|e| panic!("dlsym {symbol} in {}: {e}", lib.display()));
+    Rc::new(Loaded { f: EvmCompilerFn::new(raw), _lib: library })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Unit {
+    PerHash(B256),
+    Family(u64, u32),
+}
+
+/// Stored next to a family artifact: the inputs that determine it. A cached
+/// artifact is reused only when these match exactly.
+#[derive(Serialize, serde::Deserialize, PartialEq, Eq, Debug)]
+struct FamilyArtifactMeta {
+    skel_hash: String,
+    family_version: u32,
+    representative: String,
+    variant_ordinals: Vec<u32>,
+    skeleton_mode: String,
+}
+
+enum Job {
+    PerHash { hash: B256, bytes: Vec<u8>, symbol: String, obj: PathBuf, lib: PathBuf },
+    Family {
+        skel: u64,
+        version: u32,
+        rep_view: Vec<u8>,
+        variance: SkeletonVariance,
+        meta: FamilyArtifactMeta,
+        symbol: String,
+        obj: PathBuf,
+        lib: PathBuf,
+    },
+}
+
+struct Done {
+    unit: Unit,
+    lib: PathBuf,
+    symbol: String,
+    ms: f64,
+    cache_hit: bool,
+}
+
+fn run_job(job: Job) -> Done {
+    match job {
+        Job::PerHash { hash, bytes, symbol, obj, lib } => {
+            let t0 = Instant::now();
+            let cache_hit = lib.exists();
+            if !cache_hit {
+                compile_per_hash(&bytes, &symbol, &obj, &lib, OPT)
+                    .unwrap_or_else(|e| panic!("per-hash compile 0x{}: {e}", hex::encode(hash)));
+            }
+            Done { unit: Unit::PerHash(hash), lib, symbol, ms: t0.elapsed().as_secs_f64() * 1e3, cache_hit }
+        }
+        Job::Family { skel, version, rep_view, variance, meta, symbol, obj, lib } => {
+            let t0 = Instant::now();
+            let meta_path = lib.with_extension("json");
+            let cache_hit = lib.exists();
+            if cache_hit {
+                let stored: FamilyArtifactMeta = serde_json::from_slice(
+                    &std::fs::read(&meta_path)
+                        .unwrap_or_else(|e| panic!("{} has no layout file {}: {e}", lib.display(), meta_path.display())),
+                )
+                .expect("parse family artifact layout file");
+                assert!(
+                    stored == meta,
+                    "{} was compiled for another layout ({stored:?}, wanted {meta:?}); use a fresh --cache-dir",
+                    lib.display()
+                );
+            } else {
+                compile_skeleton_group(&rep_view, &variance, &symbol, &obj, &lib, OPT)
+                    .unwrap_or_else(|e| panic!("family compile {skel:016x} v{version}: {e}"));
+                std::fs::write(&meta_path, serde_json::to_vec_pretty(&meta).unwrap())
+                    .expect("write family artifact layout file");
+            }
+            Done { unit: Unit::Family(skel, version), lib, symbol, ms: t0.elapsed().as_secs_f64() * 1e3, cache_hit }
+        }
+    }
+}
+
+struct CompilePool {
+    jobs: Option<mpsc::Sender<Job>>,
+    done: mpsc::Receiver<Done>,
+    workers: Vec<std::thread::JoinHandle<()>>,
+    pending: usize,
+}
+
+impl CompilePool {
+    fn new(threads: usize) -> Self {
+        assert!(threads >= 1, "--compile-threads must be at least 1");
+        let (job_tx, job_rx) = mpsc::channel::<Job>();
+        let (done_tx, done_rx) = mpsc::channel::<Done>();
+        let job_rx = Arc::new(Mutex::new(job_rx));
+        let workers = (0..threads)
+            .map(|_| {
+                let rx = Arc::clone(&job_rx);
+                let tx = done_tx.clone();
+                std::thread::spawn(move || loop {
+                    let job = rx.lock().unwrap().recv();
+                    let Ok(job) = job else { return };
+                    tx.send(run_job(job)).expect("result channel closed");
+                })
+            })
+            .collect();
+        Self { jobs: Some(job_tx), done: done_rx, workers, pending: 0 }
+    }
+
+    fn submit(&mut self, job: Job) {
+        self.pending += 1;
+        self.jobs.as_ref().unwrap().send(job).expect("compile workers exited");
+    }
+
+    /// Block until every submitted job has finished. A worker that panicked
+    /// (failed compile) closes its sender; the recv error aborts the run.
+    fn drain(&mut self) -> Vec<Done> {
+        let mut out = Vec::with_capacity(self.pending);
+        while self.pending > 0 {
+            out.push(self.done.recv().expect("a compile worker died; see its panic above"));
+            self.pending -= 1;
+        }
+        out
+    }
+
+    fn shutdown(mut self) {
+        drop(self.jobs.take());
+        for w in self.workers.drain(..) {
+            w.join().expect("compile worker panicked");
+        }
+    }
+}
+
+// ── Online state ───────────────────────────────────────────────────────────
+
+#[derive(Clone)]
+enum Slot {
+    Pending,
+    Ready(Rc<Loaded>),
+    Retired,
+}
+
+enum VersionArtifact {
+    /// A family artifact compiled for this version's layout.
+    Compiled(Slot),
+    /// No table loads: the founder's per-hash artifact serves the version.
+    OnFounder(B256),
+}
+
+struct VersionState {
+    descriptor: AdmissionDescriptor,
+    artifact: VersionArtifact,
+    users: usize,
+}
+
+struct FamilyState {
+    skeleton: Vec<u8>,
+    g1_rejected: bool,
+    admission: Option<FamilyAdmission>,
+    /// First member: its values are the baked values of every version.
+    representative: Option<B256>,
+    founder: Option<B256>,
+    versions: Vec<VersionState>,
+}
+
+struct CodeState {
+    view: Vec<u8>,
+    family: u64,
+    member_index: Option<usize>,
+    per_hash: Option<Slot>,
+    /// Family version the member was admitted under; `None` = per-hash only.
+    required_version: Option<u32>,
+    /// Version currently serving the member.
+    serving_version: Option<u32>,
+    /// Table and the version layout it was built for.
+    table: Option<(u32, Rc<[u8]>)>,
+}
+
+#[derive(Serialize, Clone)]
+struct Event {
+    block: u64,
+    kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    family: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    code_hash: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    member_index: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    family_version: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    variant_ordinals: Option<Vec<u32>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    detail: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    compile_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache_hit: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    frames: Option<u64>,
+}
+
+impl Event {
+    fn new(block: u64, kind: &'static str) -> Self {
+        Event {
+            block,
+            kind,
+            family: None,
+            code_hash: None,
+            member_index: None,
+            family_version: None,
+            variant_ordinals: None,
+            detail: None,
+            compile_ms: None,
+            cache_hit: None,
+            frames: None,
+        }
+    }
+}
+
+#[derive(Serialize, Clone)]
+struct CompileEventOut {
+    block: u64,
+    family: String,
+    at_member: usize,
+    family_version: u32,
+    variant_ordinals: Vec<u32>,
+}
+
+#[derive(Default, Serialize)]
+struct FrameCounts {
+    family_native: u64,
+    per_hash_native: u64,
+    interpreter_while_compiling: u64,
+    interpreter_not_compiled: u64,
+    interpreter_create_or_empty: u64,
+}
+
+#[derive(Default, Serialize)]
+struct SeedStats {
+    seeded_families: usize,
+    offsets_used: usize,
+    offsets_not_a_push: usize,
+    offsets_on_static_jump: usize,
+}
+
+struct Runtime {
+    mode: SkeletonMode,
+    policy: OnlinePolicy,
+    seeds: HashMap<String, SeedJson>,
+    per_hash_dir: PathBuf,
+    family_dir: PathBuf,
+    families: HashMap<u64, FamilyState>,
+    codes: HashMap<B256, CodeState>,
+    pool: CompilePool,
+    block: u64,
+    events: Vec<Event>,
+    compile_events: Vec<CompileEventOut>,
+    frames: FrameCounts,
+    seed_stats: SeedStats,
+    /// Interpreter frames per code this block while its artifact compiles.
+    compiling_frames: BTreeMap<B256, u64>,
+    tx_hit_compiling: bool,
+    txs_with_interpreter_while_compiling: u64,
+}
+
+impl Runtime {
+    fn event(&mut self, kind: &'static str, fill: impl FnOnce(&mut Event)) {
+        let mut e = Event::new(self.block, kind);
+        fill(&mut e);
+        self.events.push(e);
+    }
+
+    fn submit_per_hash(&mut self, hash: B256, bytes: &[u8], detail: &str) {
+        let a = per_hash_paths(&self.per_hash_dir, &hash, OPT);
+        self.pool.submit(Job::PerHash {
+            hash,
+            bytes: bytes.to_vec(),
+            symbol: a.symbol,
+            obj: a.object,
+            lib: a.library,
+        });
+        self.codes.get_mut(&hash).unwrap().per_hash = Some(Slot::Pending);
+        let fam = self.codes[&hash].family;
+        let idx = self.codes[&hash].member_index;
+        self.event("per_hash_compile", |e| {
+            e.code_hash = Some(format!("{hash:#x}"));
+            e.family = Some(format!("{fam:016x}"));
+            e.member_index = idx;
+            e.detail = Some(detail.to_string());
+        });
+    }
+
+    fn submit_family(&mut self, skel: u64, descriptor: &AdmissionDescriptor, at_member: usize) {
+        let fam = &self.families[&skel];
+        let rep = fam.representative.expect("family without representative");
+        let version = descriptor.family_version();
+        let a = skeleton_paths(&self.family_dir, skel, OPT, Some(&format!("v{version}")));
+        let ordinals = descriptor.variant_positions().to_vec();
+        self.pool.submit(Job::Family {
+            skel,
+            version,
+            rep_view: self.codes[&rep].view.clone(),
+            variance: descriptor.variance(),
+            meta: FamilyArtifactMeta {
+                skel_hash: format!("{skel:016x}"),
+                family_version: version,
+                representative: format!("{rep:#x}"),
+                variant_ordinals: ordinals.clone(),
+                skeleton_mode: self.mode.as_str().to_string(),
+            },
+            symbol: a.symbol,
+            obj: a.object,
+            lib: a.library,
+        });
+        let kind = if version == 0 { "family_compile" } else { "recompile" };
+        let source = descriptor.source().as_str();
+        self.event(kind, |e| {
+            e.family = Some(format!("{skel:016x}"));
+            e.member_index = Some(at_member);
+            e.family_version = Some(version);
+            e.variant_ordinals = Some(ordinals.clone());
+            e.detail = Some(source.to_string());
+        });
+        self.compile_events.push(CompileEventOut {
+            block: self.block,
+            family: format!("{skel:016x}"),
+            at_member,
+            family_version: version,
+            variant_ordinals: ordinals,
+        });
+    }
+
+    fn seed_for(&mut self, skel: u64, view: &[u8], skip: &[bool]) -> Option<Seed> {
+        if self.policy != OnlinePolicy::DescriptorReal {
+            return None;
+        }
+        let sd = self.seeds.get(&format!("{skel:016x}"))?;
+        let source = match sd.source.as_str() {
+            "solc" => DescriptorSource::CompilerImmutables,
+            "clone" => DescriptorSource::Eip1167Clone,
+            other => panic!("seed {skel:016x}: unknown source '{other}'"),
+        };
+        // Same reading of the seed as arrival_replay: an offset that is not a
+        // PUSH opcode, or a PUSH feeding a static jump, is not a table load.
+        let offsets = push_opcode_offsets(view);
+        let mut mask = vec![false; offsets.len()];
+        for &o in &sd.offsets {
+            match offsets.binary_search(&o) {
+                Ok(k) if skip[k] => self.seed_stats.offsets_on_static_jump += 1,
+                Ok(k) => {
+                    mask[k] = true;
+                    self.seed_stats.offsets_used += 1;
+                }
+                Err(_) => self.seed_stats.offsets_not_a_push += 1,
+            }
+        }
+        self.seed_stats.seeded_families += 1;
+        Some(Seed { mask, source })
+    }
+
+    /// Admit one newly seen bytecode.
+    fn admit(&mut self, hash: B256, full: &[u8]) {
+        let view = bytecode_view(full, self.mode).to_vec();
+        let skel_bytes = skeleton_bytes(full, self.mode);
+        let skel = hash_bytes(&skel_bytes);
+        let new_family = !self.families.contains_key(&skel);
+        if new_family {
+            let g1 = self.mode == SkeletonMode::Emse && tail_can_fall_through(&skel_bytes);
+            self.families.insert(skel, FamilyState {
+                skeleton: skel_bytes,
+                g1_rejected: g1,
+                admission: None,
+                representative: None,
+                founder: None,
+                versions: Vec::new(),
+            });
+        } else {
+            assert!(
+                self.families[&skel].skeleton == skel_bytes,
+                "skeleton hash collision on {skel:016x}; the online runtime does not split colliding buckets"
+            );
+        }
+        self.codes.insert(hash, CodeState {
+            view: view.clone(),
+            family: skel,
+            member_index: None,
+            per_hash: None,
+            required_version: None,
+            serving_version: None,
+            table: None,
+        });
+
+        if self.families[&skel].g1_rejected {
+            self.submit_per_hash(hash, full, "g1_rejected");
+            return;
+        }
+        if self.families[&skel].admission.is_none() {
+            let skip = revmc::skeleton::skip_logic_push_mask(&view);
+            let seed = self.seed_for(skel, &view, &skip);
+            let fa = FamilyAdmission::new(skel, self.policy, &view, seed);
+            self.families.get_mut(&skel).unwrap().admission = Some(fa);
+        }
+        let fam = self.families.get_mut(&skel).unwrap();
+        let admission = fam.admission.as_mut().unwrap();
+        let member_index = admission.members();
+        let outcome = admission
+            .admit(&view)
+            .unwrap_or_else(|e| panic!("family {skel:016x} member {hash:#x}: {e}"));
+        if fam.representative.is_none()
+            && !matches!(outcome, MemberOutcome::JumpFallback { .. })
+        {
+            fam.representative = Some(hash);
+        }
+        self.codes.get_mut(&hash).unwrap().member_index = Some(member_index);
+
+        match outcome {
+            MemberOutcome::Founder => {
+                self.families.get_mut(&skel).unwrap().founder = Some(hash);
+                self.submit_per_hash(hash, full, "founder");
+            }
+            MemberOutcome::FamilyCompile { descriptor, table } => {
+                let version = descriptor.family_version();
+                let fam = self.families.get_mut(&skel).unwrap();
+                fam.versions.push(VersionState {
+                    descriptor: descriptor.clone(),
+                    artifact: VersionArtifact::Compiled(Slot::Pending),
+                    users: 0,
+                });
+                // A family formed at its second member serves the founder too.
+                if let Some(f) = fam.founder {
+                    self.codes.get_mut(&f).unwrap().required_version = Some(version);
+                }
+                self.submit_family(skel, &descriptor, member_index);
+                self.admitted(hash, version, table.data);
+            }
+            MemberOutcome::FormedOnFounder { descriptor } => {
+                let fam = self.families.get_mut(&skel).unwrap();
+                let founder = fam.founder.expect("formed without a founder");
+                fam.versions.push(VersionState {
+                    descriptor,
+                    artifact: VersionArtifact::OnFounder(founder),
+                    users: 0,
+                });
+                self.codes.get_mut(&founder).unwrap().required_version = Some(0);
+                self.event("formed_on_founder", |e| {
+                    e.family = Some(format!("{skel:016x}"));
+                    e.member_index = Some(member_index);
+                    e.family_version = Some(0);
+                    e.code_hash = Some(format!("{founder:#x}"));
+                });
+                self.admitted(hash, 0, Vec::new());
+            }
+            MemberOutcome::Admitted { family_version, table } => {
+                self.admitted(hash, family_version, table.data);
+            }
+            MemberOutcome::Recompile { descriptor, promoted: _, table } => {
+                let version = descriptor.family_version();
+                self.families.get_mut(&skel).unwrap().versions.push(VersionState {
+                    descriptor: descriptor.clone(),
+                    artifact: VersionArtifact::Compiled(Slot::Pending),
+                    users: 0,
+                });
+                self.submit_family(skel, &descriptor, member_index);
+                self.admitted(hash, version, table.data);
+            }
+            MemberOutcome::Rejected { push_ordinals } => {
+                self.event("rejected", |e| {
+                    e.family = Some(format!("{skel:016x}"));
+                    e.member_index = Some(member_index);
+                    e.variant_ordinals = Some(push_ordinals);
+                });
+                self.submit_per_hash(hash, full, "rejected");
+            }
+            MemberOutcome::JumpFallback { push_ordinals } => {
+                self.event("jump_fallback", |e| {
+                    e.family = Some(format!("{skel:016x}"));
+                    e.member_index = Some(member_index);
+                    e.code_hash = Some(format!("{hash:#x}"));
+                    e.variant_ordinals = Some(push_ordinals);
+                });
+                self.submit_per_hash(hash, full, "jump_fallback");
+            }
+        }
+    }
+
+    fn admitted(&mut self, hash: B256, version: u32, table: Vec<u8>) {
+        let code = self.codes.get_mut(&hash).unwrap();
+        code.required_version = Some(version);
+        code.table = Some((version, Rc::from(table)));
+        let (fam, idx) = (code.family, code.member_index);
+        self.event("table_build", |e| {
+            e.family = Some(format!("{fam:016x}"));
+            e.member_index = idx;
+            e.family_version = Some(version);
+            e.code_hash = Some(format!("{hash:#x}"));
+        });
+    }
+
+    fn version_artifact(&self, fam: &FamilyState, v: u32) -> Option<Rc<Loaded>> {
+        match &fam.versions[v as usize].artifact {
+            VersionArtifact::Compiled(Slot::Ready(a)) => Some(Rc::clone(a)),
+            VersionArtifact::Compiled(_) => None,
+            VersionArtifact::OnFounder(f) => match &self.codes[f].per_hash {
+                Some(Slot::Ready(a)) => Some(Rc::clone(a)),
+                _ => None,
+            },
+        }
+    }
+
+    /// Route for a frame of `hash` starting now. Migration happens here, so
+    /// only at the start of a frame, never mid-frame.
+    fn resolve(&mut self, hash: B256) -> Route {
+        let Some(code) = self.codes.get(&hash) else {
+            self.frames.interpreter_not_compiled += 1;
+            return Route::Interpreter;
+        };
+        if let Some(req) = code.required_version {
+            let fam = &self.families[&code.family];
+            let newest_ready = (req..fam.versions.len() as u32)
+                .rev()
+                .find_map(|v| self.version_artifact(fam, v).map(|a| (v, a)));
+            if let Some((v, artifact)) = newest_ready {
+                let table = self.switch_to(hash, v);
+                self.frames.family_native += 1;
+                return Route::Native { artifact, table };
+            }
+        }
+        let code = &self.codes[&hash];
+        if let Some(Slot::Ready(a)) = &code.per_hash {
+            self.frames.per_hash_native += 1;
+            return Route::Native { artifact: Rc::clone(a), table: None };
+        }
+        self.frames.interpreter_while_compiling += 1;
+        *self.compiling_frames.entry(hash).or_default() += 1;
+        self.tx_hit_compiling = true;
+        Route::Interpreter
+    }
+
+    /// Serve `hash` from family version `v`; rebuild its table when it was
+    /// built for another layout.
+    fn switch_to(&mut self, hash: B256, v: u32) -> Option<Rc<[u8]>> {
+        let code = &self.codes[&hash];
+        let skel = code.family;
+        let fam = &self.families[&skel];
+        let on_founder = matches!(fam.versions[v as usize].artifact, VersionArtifact::OnFounder(_));
+        if code.serving_version == Some(v) {
+            return if on_founder { None } else { code.table.as_ref().map(|(_, t)| Rc::clone(t)) };
+        }
+        let previous = code.serving_version;
+        let had_per_hash = matches!(code.per_hash, Some(Slot::Ready(_)));
+        let table_matches = code.table.as_ref().is_some_and(|(tv, _)| *tv == v);
+        let rebuilt = if on_founder || table_matches {
+            None
+        } else {
+            let t = check_admission(skel, &code.view, &fam.versions[v as usize].descriptor)
+                .unwrap_or_else(|e| panic!("migrating {hash:#x} to {skel:016x} v{v}: {e:?}"));
+            Some(Rc::<[u8]>::from(t.data))
+        };
+        let fam = self.families.get_mut(&skel).unwrap();
+        if let Some(p) = previous {
+            fam.versions[p as usize].users -= 1;
+        }
+        fam.versions[v as usize].users += 1;
+        let code = self.codes.get_mut(&hash).unwrap();
+        code.serving_version = Some(v);
+        if let Some(t) = rebuilt {
+            code.table = Some((v, t));
+            let idx = code.member_index;
+            let from = match previous {
+                Some(p) => format!("v{p}"),
+                None if had_per_hash => "per_hash".to_string(),
+                None => "interpreter".to_string(),
+            };
+            self.event("migration", |e| {
+                e.family = Some(format!("{skel:016x}"));
+                e.code_hash = Some(format!("{hash:#x}"));
+                e.member_index = idx;
+                e.family_version = Some(v);
+                e.detail = Some(format!("from {from}"));
+            });
+        }
+        let code = &self.codes[&hash];
+        if on_founder { None } else { code.table.as_ref().map(|(_, t)| Rc::clone(t)) }
+    }
+
+    /// Block boundary: wait for every compile, publish, and unload family
+    /// versions no member uses any more.
+    fn end_block(&mut self) {
+        for (hash, frames) in std::mem::take(&mut self.compiling_frames) {
+            let code = &self.codes[&hash];
+            let (fam, idx) = (code.family, code.member_index);
+            self.event("interpreter_while_compiling", |e| {
+                e.family = Some(format!("{fam:016x}"));
+                e.code_hash = Some(format!("{hash:#x}"));
+                e.member_index = idx;
+                e.frames = Some(frames);
+            });
+        }
+        let mut done = self.pool.drain();
+        done.sort_by_key(|d| match d.unit {
+            Unit::PerHash(h) => (0u8, h, 0u64, 0u32),
+            Unit::Family(s, v) => (1u8, B256::ZERO, s, v),
+        });
+        for d in done {
+            let loaded = load_artifact(&d.lib, &d.symbol);
+            match d.unit {
+                Unit::PerHash(h) => {
+                    self.codes.get_mut(&h).unwrap().per_hash = Some(Slot::Ready(loaded));
+                    self.event("artifact_ready", |e| {
+                        e.code_hash = Some(format!("{h:#x}"));
+                        e.compile_ms = Some(d.ms);
+                        e.cache_hit = Some(d.cache_hit);
+                    });
+                }
+                Unit::Family(s, v) => {
+                    self.families.get_mut(&s).unwrap().versions[v as usize].artifact =
+                        VersionArtifact::Compiled(Slot::Ready(loaded));
+                    self.event("artifact_ready", |e| {
+                        e.family = Some(format!("{s:016x}"));
+                        e.family_version = Some(v);
+                        e.compile_ms = Some(d.ms);
+                        e.cache_hit = Some(d.cache_hit);
+                    });
+                }
+            }
+        }
+        let mut retired = Vec::new();
+        for (skel, fam) in self.families.iter_mut() {
+            let newest_ready = fam
+                .versions
+                .iter()
+                .rposition(|vs| !matches!(vs.artifact, VersionArtifact::Compiled(Slot::Pending)));
+            let Some(newest) = newest_ready else { continue };
+            for (v, vs) in fam.versions.iter_mut().enumerate().take(newest) {
+                if vs.users == 0 {
+                    if let VersionArtifact::Compiled(slot @ Slot::Ready(_)) = &mut vs.artifact {
+                        *slot = Slot::Retired;
+                        retired.push((*skel, v as u32));
+                    }
+                }
+            }
+        }
+        retired.sort();
+        for (s, v) in retired {
+            self.event("artifact_retired", |e| {
+                e.family = Some(format!("{s:016x}"));
+                e.family_version = Some(v);
+            });
+        }
+    }
+}
+
+// ── Execution ──────────────────────────────────────────────────────────────
+
+#[derive(Clone)]
+enum Route {
+    Interpreter,
+    Native { artifact: Rc<Loaded>, table: Option<Rc<[u8]>> },
+}
+
+struct OnlineHandler<'a> {
+    rt: &'a mut Runtime,
+    /// Route of every live frame, by depth, fixed at the frame's first
+    /// segment: a compiled frame resumes through its own artifact's
+    /// `resume_at`, so switching artifacts (or interpreter <-> native) in the
+    /// middle of a frame would corrupt it.
+    routes: Vec<Option<(Option<B256>, Route)>>,
+}
+
+impl Handler for OnlineHandler<'_> {
+    type Evm = BenchEvm;
+    type Error = BenchError;
+    type HaltReason = OpHaltReason;
+
+    fn run_exec_loop(
+        &mut self,
+        evm: &mut Self::Evm,
+        first_frame_input: revm::interpreter::interpreter_action::FrameInit,
+    ) -> Result<FrameResult, Self::Error> {
+        let res = evm.frame_init(first_frame_input)?;
+        if let ItemOrResult::Result(frame_result) = res {
+            return Ok(frame_result);
+        }
+        loop {
+            let call_or_result = self.run_frame(evm)?;
+            let result = match call_or_result {
+                ItemOrResult::Item(init) => match evm.frame_init(init)? {
+                    ItemOrResult::Item(_) => continue,
+                    ItemOrResult::Result(result) => result,
+                },
+                ItemOrResult::Result(result) => result,
+            };
+            if let Some(result) = evm.frame_return_result(result)? {
+                return Ok(result);
+            }
+        }
+    }
+}
+
+impl OnlineHandler<'_> {
+    fn run_frame(
+        &mut self,
+        evm: &mut BenchEvm,
+    ) -> Result<ItemOrResult<revm::interpreter::interpreter_action::FrameInit, FrameResult>, BenchError>
+    {
+        let depth = evm.0.frame_stack.index().map_or(0, |i| i + 1);
+        assert!(depth > 0, "no frame to run");
+        self.routes.truncate(depth);
+        self.routes.resize(depth, None);
+        let (ctx, frame_stack) = (&mut evm.0.ctx, &mut evm.0.frame_stack);
+        let frame = frame_stack.get();
+        let lookup = bin_common::should_lookup_jit(
+            frame.data.is_create(),
+            frame.interpreter.input.bytecode_address,
+            frame.interpreter.bytecode.is_empty(),
+        );
+        let hash = lookup.then(|| frame.interpreter.bytecode.get_or_calculate_hash());
+        let slot = &mut self.routes[depth - 1];
+        let route = match slot {
+            Some((pinned_hash, route)) => {
+                assert_eq!(*pinned_hash, hash, "frame at depth {depth} changed code between segments");
+                route.clone()
+            }
+            None => {
+                let route = match hash {
+                    Some(h) => self.rt.resolve(h),
+                    None => {
+                        self.rt.frames.interpreter_create_or_empty += 1;
+                        Route::Interpreter
+                    }
+                };
+                *slot = Some((hash, route.clone()));
+                route
+            }
+        };
+        match route {
+            Route::Interpreter => {
+                drop((ctx, frame_stack));
+                Ok(evm.frame_run()?)
+            }
+            Route::Native { artifact, table } => {
+                let action = unsafe {
+                    match &table {
+                        Some(t) => artifact.f.call_with_interpreter_data(&mut frame.interpreter, ctx, t.as_ptr()),
+                        None => artifact.f.call_with_interpreter(&mut frame.interpreter, ctx),
+                    }
+                };
+                let result = frame.process_next_action::<_, BenchError>(ctx, action).inspect(|i| {
+                    if i.is_result() {
+                        frame.set_finished(true);
+                    }
+                })?;
+                Ok(result)
+            }
+        }
+    }
+}
+
+type TxOutcome = Result<ExecutionResult<OpHaltReason>, String>;
+
+/// Run every transaction of the block on a fresh EVM over the block's
+/// snapshot (deposits skipped, as in the other block drivers) and return the
+/// per-transaction results plus the block's final state.
+fn run_block(
+    loader: &BinLoader,
+    mut run_tx: impl FnMut(&mut BenchEvm) -> TxOutcome,
+) -> (Vec<Option<TxOutcome>>, EvmState) {
+    let chain_id = loader.raw_txs().first().and_then(|tx| tx.chain_id);
+    let cfg = build_op_cfg(chain_id);
+    let mut evm: BenchEvm = op_revm::OpEvm::new(
+        OpCtx::<EmptyDB>::op()
+            .with_cfg(cfg)
+            .with_db(loader.build_cache_db())
+            .with_tx(OpTransaction::builder().build_fill()),
+        (),
+    );
+    let mut results = Vec::with_capacity(loader.tx_count());
+    for tx_bin in loader.raw_txs() {
+        if tx_bin.tx_type == 0x7e {
+            results.push(None);
+            continue;
+        }
+        evm.0.ctx.tx = build_op_tx(tx_bin);
+        results.push(Some(run_tx(&mut evm)));
+    }
+    let state = evm.ctx().journal_mut().finalize();
+    (results, state)
+}
+
+#[derive(Default, Serialize)]
+struct Totals {
+    blocks_executed: u64,
+    blocks_missing: u64,
+    txs_compared: u64,
+    tx_mismatches: u64,
+    state_mismatches: u64,
+    txs_with_interpreter_while_compiling: u64,
+    bytecodes_admitted: usize,
+    bytecodes_skipped: usize,
+    events: BTreeMap<String, u64>,
+    frames: FrameCounts,
+}
+
+#[derive(Serialize)]
+struct Output {
+    bench_dir: String,
+    start_block: u64,
+    block_count: u64,
+    skeleton_mode: String,
+    policy: String,
+    seed: Option<String>,
+    compile_threads: usize,
+    cache_dir: String,
+    publish_rule: &'static str,
+    totals: Totals,
+    seeds: SeedStats,
+    compile_events: Vec<CompileEventOut>,
+    events: Vec<Event>,
+}
+
+fn main() {
+    let args = Args::parse();
+    let t0 = Instant::now();
+    let seeds: HashMap<String, SeedJson> = match (&args.seed, args.policy) {
+        (Some(p), OnlinePolicy::DescriptorReal) => serde_json::from_slice(
+            &std::fs::read(p).unwrap_or_else(|e| panic!("read seed file {p}: {e}")),
+        )
+        .unwrap_or_else(|e| panic!("parse seed file {p}: {e}")),
+        (None, OnlinePolicy::DescriptorReal) => panic!("--policy descriptor_real needs --seed"),
+        (Some(_), other) => panic!("--seed is only used by descriptor_real, not {}", other.as_str()),
+        (None, _) => HashMap::new(),
+    };
+    let cache_dir = PathBuf::from(&args.cache_dir);
+    let per_hash_dir = cache_dir.join("per_hash");
+    let family_dir = cache_dir.join(format!(
+        "skelot_{}_online_{}",
+        args.skeleton_mode.as_str(),
+        args.policy.as_str()
+    ));
+    std::fs::create_dir_all(&per_hash_dir).expect("create per_hash cache dir");
+    std::fs::create_dir_all(&family_dir).expect("create family cache dir");
+
+    let mut rt = Runtime {
+        mode: args.skeleton_mode,
+        policy: args.policy,
+        seeds,
+        per_hash_dir,
+        family_dir,
+        families: HashMap::new(),
+        codes: HashMap::new(),
+        pool: CompilePool::new(args.compile_threads),
+        block: args.start_block,
+        events: Vec::new(),
+        compile_events: Vec::new(),
+        frames: FrameCounts::default(),
+        seed_stats: SeedStats::default(),
+        compiling_frames: BTreeMap::new(),
+        tx_hit_compiling: false,
+        txs_with_interpreter_while_compiling: 0,
+    };
+    let mut totals = Totals::default();
+    let mut skipped_codes: std::collections::HashSet<B256> = std::collections::HashSet::new();
+    let bench_dir = Path::new(&args.bench_dir);
+
+    for bn in args.start_block..args.start_block + args.block_count {
+        rt.block = bn;
+        let state_path = bench_dir.join(format!("states/{bn}.bin"));
+        if !state_path.exists() {
+            // arrival_replay skips absent snapshots the same way.
+            totals.blocks_missing += 1;
+            continue;
+        }
+        let loader = BinLoader::new(bench_dir, bn).unwrap_or_else(|e| panic!("block {bn}: {e}"));
+
+        let mut new_codes: Vec<(B256, Vec<u8>)> = Vec::new();
+        for (hash, bytecode) in loader.code_values() {
+            if rt.codes.contains_key(hash) {
+                continue;
+            }
+            let raw = bytecode.original_byte_slice();
+            if should_skip_bytes(raw) {
+                if skipped_codes.insert(*hash) {
+                    totals.bytecodes_skipped += 1;
+                }
+                continue;
+            }
+            new_codes.push((*hash, raw.to_vec()));
+        }
+        new_codes.sort_by_key(|(h, _)| *h);
+        for (hash, raw) in &new_codes {
+            rt.admit(*hash, raw);
+        }
+        totals.bytecodes_admitted += new_codes.len();
+
+        let (interp, interp_state) = run_block(&loader, |evm| {
+            let mut h = NativeHandler;
+            h.run(evm).map_err(|e| format!("{e:?}"))
+        });
+        let (online, online_state) = run_block(&loader, |evm| {
+            rt.tx_hit_compiling = false;
+            let mut h = OnlineHandler { rt: &mut rt, routes: Vec::new() };
+            let r = h.run(evm).map_err(|e| format!("{e:?}"));
+            assert!(
+                h.routes.len() <= 1,
+                "frame routes left over after the transaction: {}",
+                h.routes.len()
+            );
+            if rt.tx_hit_compiling {
+                rt.txs_with_interpreter_while_compiling += 1;
+            }
+            r
+        });
+        for (i, (a, b)) in interp.iter().zip(online.iter()).enumerate() {
+            if a.is_some() {
+                totals.txs_compared += 1;
+            }
+            if a != b {
+                totals.tx_mismatches += 1;
+                eprintln!("MISMATCH block {bn} tx {i}\n  interpreter: {a:?}\n  online:      {b:?}");
+            }
+        }
+        if interp_state != online_state {
+            totals.state_mismatches += 1;
+            eprintln!("STATE MISMATCH block {bn}");
+        }
+        assert!(
+            totals.tx_mismatches == 0 && totals.state_mismatches == 0,
+            "online execution diverged from the interpreter at block {bn}; aborting"
+        );
+        totals.blocks_executed += 1;
+        rt.end_block();
+        if (bn - args.start_block + 1) % 100 == 0 {
+            eprintln!(
+                "[block {bn}] {} codes, {} families, {} events, {:.1}s",
+                rt.codes.len(),
+                rt.families.len(),
+                rt.events.len(),
+                t0.elapsed().as_secs_f64()
+            );
+        }
+    }
+
+    totals.txs_with_interpreter_while_compiling = rt.txs_with_interpreter_while_compiling;
+    for e in &rt.events {
+        *totals.events.entry(e.kind.to_string()).or_default() += 1;
+    }
+    let Runtime { events, compile_events, frames, seed_stats, pool, .. } = rt;
+    pool.shutdown();
+    totals.frames = frames;
+    let out = Output {
+        bench_dir: args.bench_dir.clone(),
+        start_block: args.start_block,
+        block_count: args.block_count,
+        skeleton_mode: args.skeleton_mode.as_str().to_string(),
+        policy: args.policy.as_str().to_string(),
+        seed: args.seed.clone(),
+        compile_threads: args.compile_threads,
+        cache_dir: args.cache_dir.clone(),
+        publish_rule: "block_boundary",
+        totals,
+        seeds: seed_stats,
+        compile_events,
+        events,
+    };
+    if let Some(parent) = Path::new(&args.out).parent() {
+        std::fs::create_dir_all(parent).ok();
+    }
+    std::fs::write(&args.out, serde_json::to_vec_pretty(&out).unwrap()).expect("write --out");
+    println!(
+        "blocks {} (missing {})  txs compared {}  mismatches {}  events {:?}",
+        out.totals.blocks_executed,
+        out.totals.blocks_missing,
+        out.totals.txs_compared,
+        out.totals.tx_mismatches,
+        out.totals.events
+    );
+    println!("frames {}", serde_json::to_string(&out.totals.frames).unwrap());
+    println!("seeds {}", serde_json::to_string(&out.seeds).unwrap());
+    eprintln!("done in {:.1}s", t0.elapsed().as_secs_f64());
+}
