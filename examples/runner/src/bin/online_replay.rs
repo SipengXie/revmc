@@ -89,6 +89,14 @@ struct Args {
     cache_dir: String,
     #[arg(long)]
     out: String,
+    /// Print every frame's code hash and route for one transaction
+    /// (`<block>:<tx index>`) of the online pass.
+    #[arg(long)]
+    trace_tx: Option<String>,
+    /// Diagnostic: always run these code hashes on the interpreter
+    /// (comma-separated, 0x-prefixed), to bisect a divergence.
+    #[arg(long, value_delimiter = ',')]
+    force_interpreter: Vec<B256>,
 }
 
 #[derive(serde::Deserialize)]
@@ -179,10 +187,11 @@ fn run_job(job: Job) -> Done {
                     lib.display()
                 );
             } else {
-                compile_skeleton_group(&rep_view, &variance, &symbol, &obj, &lib, OPT)
-                    .unwrap_or_else(|e| panic!("family compile {skel:016x} v{version}: {e}"));
+                // Layout file first: a library on disk always has one.
                 std::fs::write(&meta_path, serde_json::to_vec_pretty(&meta).unwrap())
                     .expect("write family artifact layout file");
+                compile_skeleton_group(&rep_view, &variance, &symbol, &obj, &lib, OPT)
+                    .unwrap_or_else(|e| panic!("family compile {skel:016x} v{version}: {e}"));
             }
             Done { unit: Unit::Family(skel, version), lib, symbol, ms: t0.elapsed().as_secs_f64() * 1e3, cache_hit }
         }
@@ -371,9 +380,29 @@ struct Runtime {
     compiling_frames: BTreeMap<B256, u64>,
     tx_hit_compiling: bool,
     txs_with_interpreter_while_compiling: u64,
+    tracing: bool,
+    force_interpreter: std::collections::HashSet<B256>,
 }
 
 impl Runtime {
+    fn describe(&self, hash: B256) -> String {
+        let Some(code) = self.codes.get(&hash) else { return "not admitted".into() };
+        format!(
+            "family {:016x} member {:?} required v{:?} serving v{:?} table v{:?} per_hash {}",
+            code.family,
+            code.member_index,
+            code.required_version,
+            code.serving_version,
+            code.table.as_ref().map(|(v, _)| *v),
+            match &code.per_hash {
+                Some(Slot::Ready(_)) => "ready",
+                Some(Slot::Pending) => "pending",
+                Some(Slot::Retired) => "retired",
+                None => "none",
+            }
+        )
+    }
+
     fn event(&mut self, kind: &'static str, fill: impl FnOnce(&mut Event)) {
         let mut e = Event::new(self.block, kind);
         fill(&mut e);
@@ -620,6 +649,10 @@ impl Runtime {
     /// Route for a frame of `hash` starting now. Migration happens here, so
     /// only at the start of a frame, never mid-frame.
     fn resolve(&mut self, hash: B256) -> Route {
+        if self.force_interpreter.contains(&hash) {
+            self.frames.interpreter_not_compiled += 1;
+            return Route::Interpreter;
+        }
         let Some(code) = self.codes.get(&hash) else {
             self.frames.interpreter_not_compiled += 1;
             return Route::Interpreter;
@@ -839,6 +872,15 @@ impl OnlineHandler<'_> {
                         Route::Interpreter
                     }
                 };
+                if self.rt.tracing {
+                    let kind = match &route {
+                        Route::Interpreter => "interpreter".to_string(),
+                        Route::Native { table: Some(t), .. } => format!("native, table {} B", t.len()),
+                        Route::Native { table: None, .. } => "native, no table".to_string(),
+                    };
+                    let what = hash.map_or("create/empty".to_string(), |h| format!("{h:#x} {}", self.rt.describe(h)));
+                    eprintln!("  trace depth {depth}: {kind}: {what}");
+                }
                 *slot = Some((hash, route.clone()));
                 route
             }
@@ -867,6 +909,49 @@ impl OnlineHandler<'_> {
 }
 
 type TxOutcome = Result<ExecutionResult<OpHaltReason>, String>;
+
+/// Print, field by field, how two final block states differ (first 10 accounts).
+fn report_state_diff(block: u64, a: &EvmState, b: &EvmState) {
+    eprintln!("STATE MISMATCH block {block}: {} vs {} accounts", a.len(), b.len());
+    let mut addrs: Vec<_> = a.keys().chain(b.keys()).copied().collect();
+    addrs.sort();
+    addrs.dedup();
+    let mut shown = 0;
+    for addr in addrs {
+        let (x, y) = (a.get(&addr), b.get(&addr));
+        if x == y {
+            continue;
+        }
+        shown += 1;
+        if shown > 10 {
+            eprintln!("  ...");
+            break;
+        }
+        let (Some(x), Some(y)) = (x, y) else {
+            eprintln!("  {addr}: present only in {}", if x.is_some() { "interpreter" } else { "online" });
+            continue;
+        };
+        eprintln!("  {addr}:");
+        if x.info != y.info {
+            eprintln!("    info interpreter {:?}\n    info online      {:?}", x.info, y.info);
+        }
+        if x.status != y.status {
+            eprintln!("    status interpreter {:?} online {:?}", x.status, y.status);
+        }
+        if x.transaction_id != y.transaction_id {
+            eprintln!("    transaction_id interpreter {} online {}", x.transaction_id, y.transaction_id);
+        }
+        let mut keys: Vec<_> = x.storage.keys().chain(y.storage.keys()).copied().collect();
+        keys.sort();
+        keys.dedup();
+        for k in keys {
+            let (sx, sy) = (x.storage.get(&k), y.storage.get(&k));
+            if sx != sy {
+                eprintln!("    slot {k:#x}: interpreter {sx:?}\n    {:>w$}   online {sy:?}", "", w = 6);
+            }
+        }
+    }
+}
 
 /// Run every transaction of the block on a fresh EVM over the block's
 /// snapshot (deposits skipped, as in the other block drivers) and return the
@@ -967,7 +1052,13 @@ fn main() {
         compiling_frames: BTreeMap::new(),
         tx_hit_compiling: false,
         txs_with_interpreter_while_compiling: 0,
+        tracing: false,
+        force_interpreter: args.force_interpreter.iter().copied().collect(),
     };
+    let trace_at: Option<(u64, usize)> = args.trace_tx.as_deref().map(|t| {
+        let (b, i) = t.split_once(':').expect("--trace-tx is <block>:<tx index>");
+        (b.parse().expect("trace block"), i.parse().expect("trace tx index"))
+    });
     let mut totals = Totals::default();
     let mut skipped_codes: std::collections::HashSet<B256> = std::collections::HashSet::new();
     let bench_dir = Path::new(&args.bench_dir);
@@ -1006,8 +1097,18 @@ fn main() {
             let mut h = NativeHandler;
             h.run(evm).map_err(|e| format!("{e:?}"))
         });
+        let mut tx_index = 0usize;
         let (online, online_state) = run_block(&loader, |evm| {
             rt.tx_hit_compiling = false;
+            // run_block skips deposits, so count positions from the tx list.
+            while loader.raw_txs()[tx_index].tx_type == 0x7e {
+                tx_index += 1;
+            }
+            rt.tracing = trace_at == Some((bn, tx_index));
+            if rt.tracing {
+                eprintln!("trace block {bn} tx {tx_index}");
+            }
+            tx_index += 1;
             let mut h = OnlineHandler { rt: &mut rt, routes: Vec::new() };
             let r = h.run(evm).map_err(|e| format!("{e:?}"));
             assert!(
@@ -1031,7 +1132,7 @@ fn main() {
         }
         if interp_state != online_state {
             totals.state_mismatches += 1;
-            eprintln!("STATE MISMATCH block {bn}");
+            report_state_diff(bn, &interp_state, &online_state);
         }
         assert!(
             totals.tx_mismatches == 0 && totals.state_mismatches == 0,
