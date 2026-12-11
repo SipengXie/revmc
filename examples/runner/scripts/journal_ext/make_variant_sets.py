@@ -2,7 +2,8 @@
 
 Input: arrival_replay JSON with families_detail[].variant_sets. Output labels:
   split                  batch (hindsight) variant ordinals, families_detail[].variant_pushes
-  <policy>_final         final variant ordinals of the policy (families that formed)
+  <policy>_final         final variant ordinals of the policy, for every family (an empty
+                         list when the family's artifact has no table loads)
   <policy>_ev<i>         i-th compile event of the policy (1-based) whose mask differs
                          from the policy's final mask, i.e. intermediate artifacts
 Usage: make_variant_sets.py <replay.json> <out.json>
@@ -14,8 +15,6 @@ fams = json.load(open(replay))["families_detail"]
 sets = {"split": {f["skel_hash"]: [v["ordinal"] for v in f["variant_pushes"]] for f in fams}}
 for f in fams:
     for policy, vs in sorted(f["variant_sets"].items()):
-        if not vs["compile_events"]:
-            continue
         final = vs["final_variant_ordinals"]
         sets.setdefault(f"{policy}_final", {})[f["skel_hash"]] = final
         for i, ev in enumerate(vs["compile_events"], 1):
