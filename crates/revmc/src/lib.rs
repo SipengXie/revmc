@@ -15,7 +15,8 @@ pub use bytecode::*;
 pub mod emse;
 pub mod profile;
 pub mod skeleton;
-pub(crate) mod skeleton_admission;
+pub mod skeleton_admission;
+pub mod widen;
 
 mod compiler;
 pub use compiler::{EvmCompiler, EvmCompilerInput};

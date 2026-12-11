@@ -1,22 +1,63 @@
+//! Reuse descriptors: the variant PUSH positions of a skeleton family plus the
+//! values every member must carry at the remaining (baked) positions.
+//!
+//! A descriptor is what lets a family artifact be compiled at its first
+//! member (compiler immutables, an EIP-1167 clone) and what online widening
+//! rewrites when a later member differs at a baked position (see
+//! [`crate::widen`]).
+
 use crate::skeleton::{
-    ImmDataTable, PushClassification, SkeletonVariance, extract_push_immediates, normalize_push_immediate,
+    ImmDataTable, PushClassification, SkeletonVariance, extract_push_immediates,
+    normalize_push_immediate,
 };
 
-const ADMISSION_DESCRIPTOR_VERSION: u32 = 1;
+/// Format tag of [`AdmissionDescriptor`]; [`AdmissionDescriptor::validate`]
+/// rejects any other value. Independent of the family's widening count,
+/// which is [`AdmissionDescriptor::family_version`].
+pub const ADMISSION_DESCRIPTOR_VERSION: u32 = 1;
 
+/// Where a descriptor's variant set came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DescriptorSource {
+    /// Compiler-reported immutable positions (solc `immutableReferences`).
+    CompilerImmutables,
+    /// The implementation-address PUSH20 of an EIP-1167 minimal proxy.
+    Eip1167Clone,
+    /// Inferred online from members that differed at baked positions.
+    Widening,
+}
+
+impl DescriptorSource {
+    /// Stable tag used in logs and output files.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DescriptorSource::CompilerImmutables => "compiler_immutables",
+            DescriptorSource::Eip1167Clone => "eip1167_clone",
+            DescriptorSource::Widening => "widening",
+        }
+    }
+}
+
+/// Variant positions and baked values of one family artifact version.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct AdmissionDescriptor {
+pub struct AdmissionDescriptor {
     descriptor_version: u32,
+    /// 0 for the first artifact of the family, +1 per widening.
+    family_version: u32,
+    source: DescriptorSource,
     skeleton_fingerprint: u64,
     variant_positions: Vec<u32>,
     invariant_values: Vec<(u32, [u8; 32])>,
 }
 
 impl AdmissionDescriptor {
-    pub(crate) fn from_bytecode(
+    /// Descriptor of family version 0: `variance`'s Variant positions become
+    /// table loads, every other PUSH is baked to `bytecode`'s value.
+    pub fn from_bytecode(
         skeleton_fingerprint: u64,
         bytecode: &[u8],
         variance: &SkeletonVariance,
+        source: DescriptorSource,
     ) -> Self {
         let descriptor_version = ADMISSION_DESCRIPTOR_VERSION;
         let pushes = extract_push_immediates(bytecode);
@@ -43,13 +84,88 @@ impl AdmissionDescriptor {
 
         Self {
             descriptor_version,
+            family_version: 0,
+            source,
             skeleton_fingerprint,
             variant_positions,
             invariant_values,
         }
     }
 
-    pub(crate) fn validate(&self) -> Result<(), DescriptorError> {
+    /// The next family version: `promoted` (currently baked positions) become
+    /// table loads, everything else is kept. The variant set only grows.
+    ///
+    /// # Panics
+    /// If an ordinal in `promoted` is not a baked position of `self`.
+    pub fn widen(&self, promoted: &[u32]) -> Self {
+        let mut variant_positions = self.variant_positions.clone();
+        for &k in promoted {
+            assert!(
+                self.invariant_values.iter().any(|(o, _)| *o == k),
+                "widening ordinal {k} is not a baked position"
+            );
+            variant_positions.push(k);
+        }
+        variant_positions.sort_unstable();
+        let invariant_values =
+            self.invariant_values.iter().filter(|(o, _)| !promoted.contains(o)).copied().collect();
+        Self {
+            descriptor_version: self.descriptor_version,
+            family_version: self.family_version + 1,
+            source: DescriptorSource::Widening,
+            skeleton_fingerprint: self.skeleton_fingerprint,
+            variant_positions,
+            invariant_values,
+        }
+    }
+
+    /// Format tag ([`ADMISSION_DESCRIPTOR_VERSION`]).
+    pub fn descriptor_version(&self) -> u32 {
+        self.descriptor_version
+    }
+
+    /// Widening count of the family this descriptor belongs to.
+    pub fn family_version(&self) -> u32 {
+        self.family_version
+    }
+
+    /// Origin of the variant set.
+    pub fn source(&self) -> DescriptorSource {
+        self.source
+    }
+
+    /// Skeleton hash of the family.
+    pub fn skeleton_fingerprint(&self) -> u64 {
+        self.skeleton_fingerprint
+    }
+
+    /// Variant PUSH ordinals, ascending; table index = rank in this list.
+    pub fn variant_positions(&self) -> &[u32] {
+        &self.variant_positions
+    }
+
+    /// Baked `(ordinal, 32-byte LE value)` pairs, ascending by ordinal.
+    pub fn invariant_values(&self) -> &[(u32, [u8; 32])] {
+        &self.invariant_values
+    }
+
+    /// Number of PUSH1..PUSH32 positions the descriptor covers.
+    pub fn push_count(&self) -> usize {
+        self.variant_positions.len() + self.invariant_values.len()
+    }
+
+    /// The variance map the family artifact of this version is compiled with.
+    pub fn variance(&self) -> SkeletonVariance {
+        let mut pushes = vec![PushClassification::Invariant; self.push_count()];
+        for (table_index, &k) in self.variant_positions.iter().enumerate() {
+            pushes[k as usize] = PushClassification::Variant { table_index: table_index as u32 };
+        }
+        SkeletonVariance { pushes, num_variant: self.variant_positions.len() as u32 }
+    }
+
+    /// Structural checks: format tag, strictly increasing ordinals, the two
+    /// ordinal lists disjoint and together covering `0..push_count`.
+    pub fn validate(&self) -> Result<(), DescriptorError> {
         if self.descriptor_version != ADMISSION_DESCRIPTOR_VERSION {
             return Err(DescriptorError::UnsupportedVersion(self.descriptor_version));
         }
@@ -76,11 +192,23 @@ impl AdmissionDescriptor {
             }
         }
 
+        let n = self.push_count() as u32;
+        let max_v = self.variant_positions.last().copied();
+        let max_i = self.invariant_values.last().map(|(o, _)| *o);
+        if let Some(m) = max_v.max(max_i) {
+            if m >= n {
+                return Err(DescriptorError::OrdinalOutOfRange { push_ordinal: m });
+            }
+        }
+
         Ok(())
     }
 }
 
-pub(crate) fn check_admission(
+/// Admit `candidate` (the mode's bytecode view) under `descriptor`: every
+/// baked position must carry the baked value. Returns the candidate's data
+/// table for the descriptor's layout.
+pub fn check_admission(
     skeleton_fingerprint: u64,
     candidate: &[u8],
     descriptor: &AdmissionDescriptor,
@@ -94,14 +222,15 @@ pub(crate) fn check_admission(
     }
 
     let pushes = extract_push_immediates(candidate);
-    let get_push = |ordinal: u32| -> Result<(usize, &[u8]), AdmissionError> {
-        pushes.get(ordinal as usize).copied().ok_or(AdmissionError::Descriptor(
-            DescriptorError::OrdinalOutOfRange { push_ordinal: ordinal },
-        ))
-    };
+    if pushes.len() != descriptor.push_count() {
+        return Err(AdmissionError::Descriptor(DescriptorError::PushCountMismatch {
+            descriptor: descriptor.push_count(),
+            candidate: pushes.len(),
+        }));
+    }
 
     for &(ordinal, expected) in &descriptor.invariant_values {
-        let (declared_len, imm) = get_push(ordinal)?;
+        let (declared_len, imm) = pushes[ordinal as usize];
         let actual = normalize_push_immediate(imm, declared_len);
         if actual != expected {
             return Err(AdmissionError::Mismatch(AdmissionMismatch::InvariantMismatch {
@@ -114,7 +243,7 @@ pub(crate) fn check_admission(
 
     let mut data = vec![0u8; descriptor.variant_positions.len() * 32];
     for (table_index, &ordinal) in descriptor.variant_positions.iter().enumerate() {
-        let (declared_len, imm) = get_push(ordinal)?;
+        let (declared_len, imm) = pushes[ordinal as usize];
         let value = normalize_push_immediate(imm, declared_len);
         let offset = table_index * 32;
         data[offset..offset + 32].copy_from_slice(&value);
@@ -123,27 +252,54 @@ pub(crate) fn check_admission(
     Ok(ImmDataTable { data })
 }
 
+/// A candidate that does not fit a descriptor.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum AdmissionMismatch {
+pub enum AdmissionMismatch {
+    /// The candidate belongs to another skeleton.
     SkeletonFingerprintMismatch,
+    /// The candidate's value at a baked position differs (the first one).
     InvariantMismatch {
+        /// The baked PUSH ordinal.
         push_ordinal: u32,
+        /// Baked 32-byte LE value.
         expected: [u8; 32],
+        /// Candidate's 32-byte LE value.
         actual: [u8; 32],
     },
 }
 
+/// A structurally invalid descriptor.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum DescriptorError {
+pub enum DescriptorError {
+    /// `descriptor_version` is not [`ADMISSION_DESCRIPTOR_VERSION`].
     UnsupportedVersion(u32),
-    OverlappingOrdinals { push_ordinal: u32 },
+    /// An ordinal is both variant and baked.
+    OverlappingOrdinals {
+        /// The ordinal listed twice.
+        push_ordinal: u32,
+    },
+    /// Ordinals are not strictly increasing.
     NonMonotonicOrdinals,
-    OrdinalOutOfRange { push_ordinal: u32 },
+    /// An ordinal lies outside `0..push_count`.
+    OrdinalOutOfRange {
+        /// The offending ordinal.
+        push_ordinal: u32,
+    },
+    /// The candidate has a different number of PUSHes than the descriptor covers.
+    PushCountMismatch {
+        /// PUSHes covered by the descriptor.
+        descriptor: usize,
+        /// PUSHes in the candidate.
+        candidate: usize,
+    },
 }
 
+/// Why [`check_admission`] refused a candidate.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum AdmissionError {
+pub enum AdmissionError {
+    /// The descriptor itself is invalid.
     Descriptor(DescriptorError),
+    /// The candidate does not fit the descriptor.
     Mismatch(AdmissionMismatch),
 }
 
@@ -158,7 +314,7 @@ mod tests {
         let b = &[0x60, 0x11, 0x60, 0x02, 0x60, 0xaa, 0x00];
         let variance = analyze_skeleton_group(&[a, b]);
 
-        let descriptor = AdmissionDescriptor::from_bytecode(0xdead_beef, a, &variance);
+        let descriptor = AdmissionDescriptor::from_bytecode(0xdead_beef, a, &variance, DescriptorSource::Widening);
 
         assert_eq!(descriptor.descriptor_version, 1);
         assert_eq!(descriptor.skeleton_fingerprint, 0xdead_beef);
@@ -195,7 +351,7 @@ mod tests {
         let a = &[0x60, 0x11, 0x60, 0x01, 0x60, 0xaa, 0x00];
         let b = &[0x60, 0x11, 0x60, 0x02, 0x60, 0xaa, 0x00];
         let variance = analyze_skeleton_group(&[a, b]);
-        let descriptor = AdmissionDescriptor::from_bytecode(0xbeef, a, &variance);
+        let descriptor = AdmissionDescriptor::from_bytecode(0xbeef, a, &variance, DescriptorSource::Widening);
 
         let table = check_admission(0xbeef, b, &descriptor).unwrap();
         let expected = build_data_table(b, &variance);
@@ -207,7 +363,7 @@ mod tests {
     fn test_check_admission_returns_empty_table_for_all_invariant_family() {
         let a = &[0x60, 0x11, 0x60, 0xaa, 0x00];
         let variance = analyze_skeleton_group(&[a]);
-        let descriptor = AdmissionDescriptor::from_bytecode(0x99, a, &variance);
+        let descriptor = AdmissionDescriptor::from_bytecode(0x99, a, &variance, DescriptorSource::Widening);
 
         let table = check_admission(0x99, a, &descriptor).unwrap();
         assert!(table.data.is_empty());
@@ -219,7 +375,7 @@ mod tests {
         let b = &[0x60, 0x22, 0x60, 0x02, 0x60, 0xaa, 0x00];
         let variance =
             analyze_skeleton_group(&[a, &[0x60, 0x11, 0x60, 0x02, 0x60, 0xaa, 0x00]]);
-        let descriptor = AdmissionDescriptor::from_bytecode(0xbeef, a, &variance);
+        let descriptor = AdmissionDescriptor::from_bytecode(0xbeef, a, &variance, DescriptorSource::Widening);
 
         assert!(matches!(
             check_admission(0xbeef, b, &descriptor),
@@ -234,7 +390,7 @@ mod tests {
     fn test_check_admission_rejects_skeleton_fingerprint_mismatch() {
         let a = &[0x60, 0x11, 0x60, 0x01, 0x00];
         let variance = analyze_skeleton_group(&[a]);
-        let descriptor = AdmissionDescriptor::from_bytecode(7, a, &variance);
+        let descriptor = AdmissionDescriptor::from_bytecode(7, a, &variance, DescriptorSource::Widening);
 
         assert!(matches!(
             check_admission(8, a, &descriptor),
@@ -249,7 +405,7 @@ mod tests {
         let a = &[0x60, 0x01, 0x60, 0x02, 0x00];
         let b = &[0x60, 0x03, 0x60, 0x04, 0x00];
         let variance = analyze_skeleton_group(&[a, b]);
-        let descriptor = AdmissionDescriptor::from_bytecode(5, a, &variance);
+        let descriptor = AdmissionDescriptor::from_bytecode(5, a, &variance, DescriptorSource::Widening);
 
         let table = check_admission(5, b, &descriptor).unwrap();
         assert_eq!(table.data.len(), 64);
@@ -259,7 +415,7 @@ mod tests {
     fn test_check_admission_matches_truncated_immediate_behavior() {
         let a = &[0x61, 0x12, 0x00];
         let variance = analyze_skeleton_group(&[a]);
-        let descriptor = AdmissionDescriptor::from_bytecode(3, a, &variance);
+        let descriptor = AdmissionDescriptor::from_bytecode(3, a, &variance, DescriptorSource::Widening);
 
         let table = check_admission(3, a, &descriptor).unwrap();
         assert!(table.data.is_empty());
@@ -269,6 +425,8 @@ mod tests {
     fn test_validate_descriptor_rejects_overlapping_ordinals() {
         let descriptor = AdmissionDescriptor {
             descriptor_version: 1,
+            family_version: 0,
+            source: DescriptorSource::Widening,
             skeleton_fingerprint: 7,
             variant_positions: vec![1],
             invariant_values: vec![(1, [0u8; 32])],
@@ -284,6 +442,8 @@ mod tests {
     fn test_validate_descriptor_rejects_non_monotonic_variant_positions() {
         let descriptor = AdmissionDescriptor {
             descriptor_version: 1,
+            family_version: 0,
+            source: DescriptorSource::Widening,
             skeleton_fingerprint: 7,
             variant_positions: vec![2, 1],
             invariant_values: vec![],
@@ -299,6 +459,8 @@ mod tests {
     fn test_validate_descriptor_rejects_unsupported_version() {
         let descriptor = AdmissionDescriptor {
             descriptor_version: ADMISSION_DESCRIPTOR_VERSION + 1,
+            family_version: 0,
+            source: DescriptorSource::Widening,
             skeleton_fingerprint: 7,
             variant_positions: vec![],
             invariant_values: vec![],
@@ -332,7 +494,7 @@ mod tests {
         let variance = analyze_skeleton_group(&refs);
 
         let anchor = proxies[0];
-        let descriptor = AdmissionDescriptor::from_bytecode(0xbf4abe9c, anchor, &variance);
+        let descriptor = AdmissionDescriptor::from_bytecode(0xbf4abe9c, anchor, &variance, DescriptorSource::Eip1167Clone);
 
         for (i, candidate) in proxies.iter().enumerate() {
             let table = check_admission(0xbf4abe9c, candidate, &descriptor)
