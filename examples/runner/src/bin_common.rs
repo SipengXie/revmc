@@ -14,7 +14,10 @@ use op_revm::transaction::OpTransaction;
 use op_revm::{DefaultOp, OpEvm, OpHaltReason, OpSpecId, OpTransactionError};
 use revm::{
     bytecode::Bytecode,
-    context::{CfgEnv, TxEnv},
+    context::{BlockEnv, CfgEnv, TxEnv},
+    context_interface::block::BlobExcessGasAndPrice,
+    context_interface::either::Either,
+    context_interface::transaction::{AccessList, AccessListItem, SignedAuthorization},
     context_interface::result::{EVMError, ExecutionResult},
     context_interface::JournalTr,
     database::{CacheDB, EmptyDB},
@@ -159,6 +162,12 @@ pub struct TxBin {
     pub source_hash: Option<[u8; 32]>,
     pub mint: Option<[u8; 32]>,
     pub is_system_tx: bool,
+    /// EIP-7702 authorizations and EIP-4844 blob hashes are not in `txs/`;
+    /// `BinLoader::new` fills them from `blocks_json/`.
+    #[serde(skip)]
+    pub authorization_list: Vec<SignedAuthorization>,
+    #[serde(skip)]
+    pub blob_hashes: Vec<B256>,
 }
 
 #[derive(Deserialize)]
@@ -177,7 +186,19 @@ impl TxBin {
             Some(addr) => TxKind::Call(Address::from_slice(&addr)),
             None => TxKind::Create,
         };
+        let access_list = AccessList(
+            self.access_list
+                .iter()
+                .map(|item| AccessListItem {
+                    address: Address::from(item.address),
+                    storage_keys: item.storage_keys.iter().map(|k| B256::from(*k)).collect(),
+                })
+                .collect(),
+        );
         TxEnv {
+            // Deposits keep the base type 0; OpTransaction reports them as
+            // deposits through their source hash.
+            tx_type: if self.tx_type == 0x7e { 0 } else { self.tx_type },
             caller,
             gas_limit: self.gas_limit,
             gas_price: self.gas_price,
@@ -186,7 +207,11 @@ impl TxBin {
             data: Bytes::from(self.data.clone()),
             nonce: self.nonce,
             chain_id: self.chain_id,
-            ..Default::default()
+            access_list,
+            gas_priority_fee: self.gas_priority_fee,
+            blob_hashes: self.blob_hashes.clone(),
+            max_fee_per_blob_gas: self.max_fee_per_blob_gas,
+            authorization_list: self.authorization_list.iter().cloned().map(Either::Left).collect(),
         }
     }
 }
@@ -196,6 +221,65 @@ impl TxBin {
 pub struct BinLoader {
     pub snapshot: CacheSnapshot,
     pub block_bin: BlockBin,
+    block_env: BlockEnv,
+    chain_id: u64,
+    /// Hashes of the 256 blocks before this one, for BLOCKHASH.
+    block_hashes: Vec<(u64, B256)>,
+}
+
+/// The fields of `blocks_json/<n>.json` (the exporter's saved
+/// `eth_getBlockByNumber` result with full transactions) that the replay
+/// needs beyond `txs/`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BlockJson {
+    number: String,
+    timestamp: String,
+    gas_limit: String,
+    base_fee_per_gas: Option<String>,
+    miner: Address,
+    mix_hash: Option<B256>,
+    excess_blob_gas: Option<String>,
+    transactions: Vec<BlockJsonTx>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BlockJsonTx {
+    from: Address,
+    nonce: String,
+    chain_id: Option<String>,
+    #[serde(default)]
+    authorization_list: Vec<SignedAuthorization>,
+    #[serde(default)]
+    blob_versioned_hashes: Vec<B256>,
+}
+
+fn hex_u64(s: &str) -> u64 {
+    u64::from_str_radix(s.trim_start_matches("0x"), 16).unwrap_or_else(|e| panic!("hex quantity {s}: {e}"))
+}
+
+/// `block_hashes.bin` of a corpus (u64 count, then u64 block number and
+/// 32-byte hash per entry, little-endian), read once per directory.
+fn corpus_block_hashes(bench_dir: &Path) -> Arc<HashMap<u64, B256>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<std::path::PathBuf, Arc<HashMap<u64, B256>>>>> =
+        std::sync::OnceLock::new();
+    let mut cache = CACHE.get_or_init(Default::default).lock().unwrap();
+    cache
+        .entry(bench_dir.to_path_buf())
+        .or_insert_with(|| {
+            let path = bench_dir.join("block_hashes.bin");
+            let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("read {path:?}: {e}"));
+            let n = u64::from_le_bytes(bytes[..8].try_into().unwrap()) as usize;
+            assert_eq!(bytes.len(), 8 + n * 40, "{path:?}: size does not match its count {n}");
+            Arc::new(
+                bytes[8..]
+                    .chunks_exact(40)
+                    .map(|e| (u64::from_le_bytes(e[..8].try_into().unwrap()), B256::from_slice(&e[8..])))
+                    .collect(),
+            )
+        })
+        .clone()
 }
 
 impl BinLoader {
@@ -224,10 +308,68 @@ impl BinLoader {
         }
 
         let txs_data = std::fs::read(&txs_path).map_err(|e| format!("read {:?}: {e}", txs_path))?;
-        let block_bin: BlockBin = bincode::deserialize(&txs_data)
+        let mut block_bin: BlockBin = bincode::deserialize(&txs_data)
             .map_err(|e| format!("deserialize txs/{block_number}.bin: {e}"))?;
 
-        Ok(Self { snapshot, block_bin })
+        let json_path = bench_dir.join(format!("blocks_json/{block_number}.json"));
+        let json: BlockJson = serde_json::from_slice(
+            &std::fs::read(&json_path).map_err(|e| format!("read {json_path:?}: {e}"))?,
+        )
+        .map_err(|e| format!("parse {json_path:?}: {e}"))?;
+        if hex_u64(&json.number) != block_number || json.transactions.len() != block_bin.txs.len() {
+            return Err(format!(
+                "{json_path:?}: block {} with {} transactions, txs/ has block {block_number} with {}",
+                hex_u64(&json.number),
+                json.transactions.len(),
+                block_bin.txs.len()
+            ));
+        }
+        for (i, (tx, j)) in block_bin.txs.iter_mut().zip(json.transactions).enumerate() {
+            if Address::from(tx.caller) != j.from || tx.nonce != hex_u64(&j.nonce) {
+                return Err(format!("{json_path:?}: transaction {i} differs from txs/{block_number}.bin"));
+            }
+            tx.authorization_list = j.authorization_list;
+            tx.blob_hashes = j.blob_versioned_hashes;
+        }
+        let chain_id = block_bin
+            .txs
+            .iter()
+            .find_map(|tx| tx.chain_id)
+            .ok_or_else(|| format!("block {block_number}: no transaction carries a chain id"))?;
+        let block_env = BlockEnv {
+            number: U256::from(block_number),
+            beneficiary: json.miner,
+            timestamp: U256::from(hex_u64(&json.timestamp)),
+            gas_limit: hex_u64(&json.gas_limit),
+            basefee: json.base_fee_per_gas.as_deref().map_or(0, hex_u64),
+            difficulty: U256::ZERO,
+            prevrandao: Some(json.mix_hash.unwrap_or_default()),
+            // The replay runs every chain under one Prague-based spec.
+            blob_excess_gas_and_price: Some(BlobExcessGasAndPrice::new(
+                json.excess_blob_gas.as_deref().map_or(0, hex_u64),
+                revm::primitives::eip4844::BLOB_BASE_FEE_UPDATE_FRACTION_PRAGUE,
+            )),
+        };
+        let hashes = corpus_block_hashes(bench_dir);
+        let block_hashes = (block_number.saturating_sub(256)..block_number)
+            .map(|n| {
+                let h = hashes.get(&n).ok_or_else(|| format!("block_hashes.bin has no hash for block {n}"))?;
+                Ok((n, *h))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+
+        Ok(Self { snapshot, block_bin, block_env, chain_id, block_hashes })
+    }
+
+    /// The block's environment from its mainnet header.
+    pub fn block_env(&self) -> BlockEnv {
+        self.block_env.clone()
+    }
+
+    /// Chain id of the block's transactions (the first one that has one;
+    /// OP deposits carry none).
+    pub fn chain_id(&self) -> u64 {
+        self.chain_id
     }
 
     pub fn block_number(&self) -> u64 {
@@ -270,6 +412,9 @@ impl BinLoader {
         }
         for (code_hash, bytecode) in &self.snapshot.codes {
             db.cache.contracts.insert(*code_hash, bytecode.clone());
+        }
+        for (n, h) in &self.block_hashes {
+            db.cache.block_hashes.insert(U256::from(*n), *h);
         }
         db
     }
@@ -451,15 +596,7 @@ pub fn snapshot_before_tx(
     tx_index: usize,
     skip_deposits: bool,
 ) -> Result<CacheDB<EmptyDB>, String> {
-    let chain_id = loader.raw_txs().first().and_then(|tx| tx.chain_id);
-    let cfg = build_op_cfg(chain_id);
-    let dummy_tx = OpTransaction::builder().build_fill();
-
-    let mut evm: BenchEvm = {
-        let ctx =
-            OpCtx::<EmptyDB>::op().with_cfg(cfg).with_db(loader.build_cache_db()).with_tx(dummy_tx);
-        op_revm::OpEvm::new(ctx, ())
-    };
+    let mut evm = make_evm(loader);
 
     for (i, tx_bin) in loader.raw_txs().iter().enumerate() {
         if i == tx_index {
@@ -481,20 +618,11 @@ pub fn snapshot_before_tx(
     Ok(evm.0.ctx.journaled_state.database.clone())
 }
 
-/// Build a fresh `BenchEvm` by cloning `snapshot` as the backing DB and seeding
-/// `ctx.tx` with `tx_bin`. Caller typically installs a custom handler before
-/// calling `.run(&mut evm)`.
-pub fn single_tx_evm(
-    snapshot: &CacheDB<EmptyDB>,
-    chain_id: Option<u64>,
-    tx_bin: &TxBin,
-) -> BenchEvm {
-    let cfg = build_op_cfg(chain_id);
-    let dummy_tx = OpTransaction::builder().build_fill();
-    let mut evm: BenchEvm = {
-        let ctx = OpCtx::<EmptyDB>::op().with_cfg(cfg).with_db(snapshot.clone()).with_tx(dummy_tx);
-        op_revm::OpEvm::new(ctx, ())
-    };
+/// Build a fresh `BenchEvm` for one of `loader`'s transactions by cloning
+/// `snapshot` as the backing DB and seeding `ctx.tx` with `tx_bin`. Caller
+/// typically installs a custom handler before calling `.run(&mut evm)`.
+pub fn single_tx_evm(loader: &BinLoader, snapshot: &CacheDB<EmptyDB>, tx_bin: &TxBin) -> BenchEvm {
+    let mut evm = evm_over(loader, snapshot.clone(), ());
     evm.0.ctx.tx = build_op_tx(tx_bin);
     evm
 }
@@ -624,34 +752,57 @@ pub use tx_index::*;
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
 
-/// Create a fresh EVM with a CacheDB from the loader.
-pub fn make_evm(loader: &BinLoader, chain_id: Option<u64>) -> BenchEvm {
-    let cfg = build_op_cfg(chain_id);
-    let db = loader.build_cache_db();
-    let dummy_tx = OpTransaction::builder().build_fill();
-    let ctx = OpCtx::<EmptyDB>::op().with_cfg(cfg).with_db(db).with_tx(dummy_tx);
-    OpEvm::new(ctx, ())
+/// An EVM over `db` with the chain id and block environment of `loader`'s
+/// block. Every replay of a corpus block builds its EVM here.
+pub fn evm_over<I>(
+    loader: &BinLoader,
+    db: CacheDB<EmptyDB>,
+    inspector: I,
+) -> OpEvm<op_revm::OpContext<CacheDB<EmptyDB>>, I> {
+    let ctx = OpCtx::<EmptyDB>::op()
+        .with_cfg(build_op_cfg(Some(loader.chain_id())))
+        .with_block(loader.block_env())
+        .with_db(db)
+        .with_tx(OpTransaction::builder().build_fill());
+    OpEvm::new(ctx, inspector)
+}
+
+/// Create a fresh EVM over the block's pre-state.
+pub fn make_evm(loader: &BinLoader) -> BenchEvm {
+    evm_over(loader, loader.build_cache_db(), ())
 }
 
 /// Same as [`make_evm`] but with an inspector attached. Diagnostics only —
 /// the step hook fires on every opcode, so this must never be used in a
 /// timed measurement.
-pub fn make_evm_with_inspector<I>(
-    loader: &BinLoader,
-    chain_id: Option<u64>,
-    inspector: I,
-) -> OpEvm<op_revm::OpContext<CacheDB<EmptyDB>>, I> {
-    let cfg = build_op_cfg(chain_id);
-    let db = loader.build_cache_db();
-    let dummy_tx = OpTransaction::builder().build_fill();
-    let ctx = OpCtx::<EmptyDB>::op().with_cfg(cfg).with_db(db).with_tx(dummy_tx);
-    OpEvm::new(ctx, inspector)
+pub fn make_evm_with_inspector<I>(loader: &BinLoader, inspector: I) -> OpEvm<op_revm::OpContext<CacheDB<EmptyDB>>, I> {
+    evm_over(loader, loader.build_cache_db(), inspector)
 }
 
 #[cfg(test)]
 mod tests {
     use super::should_lookup_jit;
     use revm::primitives::Address;
+
+    /// Base block 38004930 of the local corpus: header fields, chain id, and
+    /// the EIP-7702 authorizations of its two type-4 transactions.
+    #[test]
+    fn loader_reads_block_env_and_authorizations() {
+        use revm::primitives::{address, U256};
+        let loader =
+            super::BinLoader::new(std::path::Path::new("/home/ubuntu/sipeng/bench_data_base"), 38004930).unwrap();
+        let env = loader.block_env();
+        assert_eq!(env.number, U256::from(38004930u64));
+        assert_eq!(env.timestamp, U256::from(0x69122e67u64));
+        assert_eq!(env.basefee, 0x1385a3);
+        assert_eq!(env.beneficiary, address!("0x4200000000000000000000000000000000000011"));
+        assert_eq!(loader.chain_id(), 8453);
+        let type4: Vec<_> = loader.raw_txs().iter().filter(|t| t.tx_type == 4).collect();
+        assert_eq!(type4.len(), 2);
+        assert!(type4.iter().all(|t| !t.authorization_list.is_empty()));
+        let db = loader.build_cache_db();
+        assert_eq!(db.cache.block_hashes.len(), 256);
+    }
 
     #[test]
     fn skips_create_frames() {

@@ -189,7 +189,7 @@ fn time_tx_ns(
     functions: Option<&std::sync::Arc<HashMap<B256, revmc_context::RawEvmCompilerFn>>>,
     rounds: usize,
 ) -> Vec<u64> {
-    let chain_id = loader.raw_txs().first().and_then(|tx| tx.chain_id);
+    let chain_id = Some(loader.chain_id());
     let cfg = build_op_cfg(chain_id);
     let dummy_tx = OpTransaction::builder().build_fill();
     let tx_bin = &loader.raw_txs()[TX_IDX];
@@ -199,7 +199,7 @@ fn time_tx_ns(
         let mut evm: BenchEvm = {
             let ctx = OpCtx::<EmptyDB>::op()
                 .with_cfg(cfg.clone())
-                .with_db(loader.build_cache_db())
+                .with_block(loader.block_env()).with_db(loader.build_cache_db())
                 .with_tx(dummy_tx.clone());
             op_revm::OpEvm::new(ctx, ())
         };
@@ -361,13 +361,13 @@ fn main() {
 
     // ── 7. Frame trace ────────────────────────────────────────────────────────
     println!("\n── 7. Frame trace (which frames execute during construction) ─");
-    let chain_id = loader.raw_txs().first().and_then(|tx| tx.chain_id);
+    let chain_id = Some(loader.chain_id());
     let cfg = build_op_cfg(chain_id);
     let dummy_tx = OpTransaction::builder().build_fill();
     let mut trace_evm: BenchEvm = {
         let ctx = OpCtx::<EmptyDB>::op()
             .with_cfg(cfg)
-            .with_db(loader.build_cache_db())
+            .with_block(loader.block_env()).with_db(loader.build_cache_db())
             .with_tx(dummy_tx);
         op_revm::OpEvm::new(ctx, ())
     };

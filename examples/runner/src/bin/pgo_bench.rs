@@ -315,7 +315,7 @@ fn execute_block(
     let mut evm: BenchEvm = {
         let ctx = OpCtx::<EmptyDB>::op()
             .with_cfg(cfg)
-            .with_db(loader.build_cache_db())
+            .with_block(loader.block_env()).with_db(loader.build_cache_db())
             .with_tx(dummy_tx);
         op_revm::OpEvm::new(ctx, ())
     };
@@ -482,7 +482,7 @@ fn main() {
     println!(
         "\n--- Execution ({WARMUP_ROUNDS} warmup + {MEASURE_ROUNDS} measured) ---"
     );
-    let chain_id = loader.raw_txs().first().and_then(|tx| tx.chain_id);
+    let chain_id = Some(loader.chain_id());
 
     let sd_nopgo = Arc::new(skeleton_dispatch);
     let sd_pgo = Arc::new(skeleton_pgo_dispatch);

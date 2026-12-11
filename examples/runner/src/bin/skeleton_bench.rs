@@ -178,7 +178,7 @@ fn execute_block(
     let dummy_tx = OpTransaction::builder().build_fill();
     let mut evm: BenchEvm = {
         let ctx =
-            OpCtx::<EmptyDB>::op().with_cfg(cfg).with_db(loader.build_cache_db()).with_tx(dummy_tx);
+            OpCtx::<EmptyDB>::op().with_cfg(cfg).with_block(loader.block_env()).with_db(loader.build_cache_db()).with_tx(dummy_tx);
         op_revm::OpEvm::new(ctx, ())
     };
 
@@ -225,7 +225,7 @@ fn main() {
         loader.tx_count()
     );
 
-    let chain_id = loader.raw_txs().first().and_then(|tx| tx.chain_id);
+    let chain_id = Some(loader.chain_id());
 
     // ── Noise floor pre-flight (native-only, before any compilation) ─────
     println!("\n--- Noise floor pre-flight ({} native runs) ---", cli.rounds);

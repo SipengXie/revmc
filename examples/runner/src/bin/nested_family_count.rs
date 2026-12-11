@@ -159,8 +159,7 @@ impl Handler for NestedCounter {
 
 fn replay_block(bench_dir: &Path, block: u64, family_of: &Arc<HashMap<B256, u64>>) -> Counts {
     let Ok(loader) = BinLoader::new(bench_dir, block) else { return Counts::default() };
-    let chain_id = loader.raw_txs().first().and_then(|tx| tx.chain_id);
-    let mut evm = make_evm(&loader, chain_id);
+    let mut evm = make_evm(&loader);
     let mut handler = NestedCounter::new(family_of.clone());
 
     for tx_bin in loader.raw_txs() {

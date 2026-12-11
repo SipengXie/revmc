@@ -131,7 +131,6 @@ fn main() {
             .iter()
             .filter_map(|(a, acc)| acc.info.as_ref().map(|i| (*a, i.code_hash)))
             .collect();
-        let chain_id = loader.raw_txs().first().and_then(|t| t.chain_id);
 
         // One EVM per block so intra-block state carries across txs, as in
         // the normal replay path.
@@ -140,7 +139,7 @@ fn main() {
             never_hashes: never_hashes.clone(),
             code_of,
         };
-        let mut evm = bin_common::make_evm_with_inspector(&loader, chain_id, insp);
+        let mut evm = bin_common::make_evm_with_inspector(&loader, insp);
         for tx in loader.raw_txs() {
             if tx.tx_type == 0x7e {
                 continue;

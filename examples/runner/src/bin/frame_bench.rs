@@ -170,10 +170,9 @@ impl Handler for InstrumentedHandler {
 /// Run a full block with a given handler, return total execution duration.
 fn bench_block<H: Handler<Evm = BenchEvm, Error = BenchError, HaltReason = OpHaltReason>>(
     loader: &BinLoader,
-    chain_id: Option<u64>,
     handler: &mut H,
 ) -> Duration {
-    let mut evm = make_evm(loader, chain_id);
+    let mut evm = make_evm(loader);
     let mut total = Duration::ZERO;
     for tx_bin in loader.raw_txs() {
         if tx_bin.tx_type == 0x7e {
@@ -192,14 +191,13 @@ const BENCH_ROUNDS: usize = 5;
 /// Run bench_block N times, return median duration.
 fn bench_block_median<H: Handler<Evm = BenchEvm, Error = BenchError, HaltReason = OpHaltReason>>(
     loader: &BinLoader,
-    chain_id: Option<u64>,
     mut make_handler: impl FnMut() -> H,
 ) -> Duration {
     // Warmup
-    bench_block(loader, chain_id, &mut make_handler());
+    bench_block(loader, &mut make_handler());
     // Collect samples
     let mut samples: Vec<Duration> = (0..BENCH_ROUNDS)
-        .map(|_| bench_block(loader, chain_id, &mut make_handler()))
+        .map(|_| bench_block(loader, &mut make_handler()))
         .collect();
     samples.sort();
     samples[BENCH_ROUNDS / 2]
@@ -297,11 +295,10 @@ impl Handler for TimedJitHandler {
 /// Run a full block with a timed handler, return (total_wall_time, exec_loop_time).
 fn bench_block_timed<H: Handler<Evm = BenchEvm, Error = BenchError, HaltReason = OpHaltReason>>(
     loader: &BinLoader,
-    chain_id: Option<u64>,
     handler: &mut H,
     get_exec_loop: impl Fn(&H) -> Duration,
 ) -> (Duration, Duration) {
-    let mut evm = make_evm(loader, chain_id);
+    let mut evm = make_evm(loader);
     let mut total = Duration::ZERO;
     for tx_bin in loader.raw_txs() {
         if tx_bin.tx_type == 0x7e {
@@ -318,15 +315,14 @@ fn bench_block_timed<H: Handler<Evm = BenchEvm, Error = BenchError, HaltReason =
 /// Run timed benchmark with warmup + median, return median (total, exec_loop).
 fn bench_block_timed_median<H: Handler<Evm = BenchEvm, Error = BenchError, HaltReason = OpHaltReason>>(
     loader: &BinLoader,
-    chain_id: Option<u64>,
     mut make_handler: impl FnMut() -> H,
     get_exec_loop: impl Fn(&H) -> Duration,
 ) -> (Duration, Duration) {
     // Warmup
-    bench_block_timed(loader, chain_id, &mut make_handler(), &get_exec_loop);
+    bench_block_timed(loader, &mut make_handler(), &get_exec_loop);
     // Collect samples
     let mut samples: Vec<(Duration, Duration)> = (0..BENCH_ROUNDS)
-        .map(|_| bench_block_timed(loader, chain_id, &mut make_handler(), &get_exec_loop))
+        .map(|_| bench_block_timed(loader, &mut make_handler(), &get_exec_loop))
         .collect();
     samples.sort_by_key(|s| s.0);
     samples[BENCH_ROUNDS / 2]
@@ -617,12 +613,12 @@ fn main() {
     );
 
     // Phase 3: Warmup + instrumented per-frame profiling
-    let chain_id = loader.raw_txs().first().and_then(|tx| tx.chain_id);
+    let chain_id = Some(loader.chain_id());
 
     // Warmup: run both native and JIT once to load all code into icache
     eprintln!("=== Warmup: loading JIT code into icache ===");
-    bench_block(&loader, chain_id, &mut NativeHandler);
-    bench_block(&loader, chain_id, &mut JitHandler {
+    bench_block(&loader, &mut NativeHandler);
+    bench_block(&loader, &mut JitHandler {
         functions: compiled.functions.clone(),
     });
 
@@ -632,14 +628,14 @@ fn main() {
     let mut native_evm: BenchEvm = {
         let ctx = OpCtx::<EmptyDB>::op()
             .with_cfg(cfg.clone())
-            .with_db(loader.build_cache_db())
+            .with_block(loader.block_env()).with_db(loader.build_cache_db())
             .with_tx(dummy_tx.clone());
         op_revm::OpEvm::new(ctx, ())
     };
     let mut jit_evm: BenchEvm = {
         let ctx = OpCtx::<EmptyDB>::op()
             .with_cfg(cfg)
-            .with_db(loader.build_cache_db())
+            .with_block(loader.block_env()).with_db(loader.build_cache_db())
             .with_tx(dummy_tx);
         op_revm::OpEvm::new(ctx, ())
     };
@@ -810,16 +806,16 @@ fn main() {
         BENCH_ROUNDS
     );
 
-    let native_dur = bench_block_median(&loader, chain_id, || NativeHandler);
+    let native_dur = bench_block_median(&loader, || NativeHandler);
 
-    let full_jit_dur = bench_block_median(&loader, chain_id, {
+    let full_jit_dur = bench_block_median(&loader, {
         let fns = all_functions.clone();
         move || JitHandler {
             functions: fns.clone(),
         }
     });
 
-    let warm_selective_dur = bench_block_median(&loader, chain_id, {
+    let warm_selective_dur = bench_block_median(&loader, {
         let fns = warm_whitelist.clone();
         move || JitHandler {
             functions: fns.clone(),
@@ -828,7 +824,7 @@ fn main() {
 
     let mut threshold_results: Vec<(usize, usize, Duration)> = Vec::new();
     for (min_calls, wl) in &whitelists {
-        let dur = bench_block_median(&loader, chain_id, {
+        let dur = bench_block_median(&loader, {
             let fns = wl.clone();
             move || JitHandler {
                 functions: fns.clone(),
@@ -885,14 +881,12 @@ fn main() {
 
     let (native_total, native_exec) = bench_block_timed_median(
         &loader,
-        chain_id,
         || TimedNativeHandler::new(),
         |h| h.exec_loop_total,
     );
 
     let (jit_total, jit_exec) = bench_block_timed_median(
         &loader,
-        chain_id,
         {
             let fns = all_functions.clone();
             move || TimedJitHandler::new(fns.clone())

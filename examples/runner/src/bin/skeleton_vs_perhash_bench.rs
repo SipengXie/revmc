@@ -184,7 +184,7 @@ fn execute_block_timed(
     let dummy_tx = OpTransaction::builder().build_fill();
     let mut evm: BenchEvm = {
         let ctx =
-            OpCtx::<EmptyDB>::op().with_cfg(cfg).with_db(loader.build_cache_db()).with_tx(dummy_tx);
+            OpCtx::<EmptyDB>::op().with_cfg(cfg).with_block(loader.block_env()).with_db(loader.build_cache_db()).with_tx(dummy_tx);
         op_revm::OpEvm::new(ctx, ())
     };
     let mut results = Vec::with_capacity(loader.tx_count());
@@ -516,7 +516,7 @@ fn main() {
                 continue;
             }
         };
-        let chain_id = loader.raw_txs().first().and_then(|tx| tx.chain_id);
+        let chain_id = Some(loader.chain_id());
 
         // Correctness check: only run when comparing both modes; for single-mode
         // hardware-counter wraps the cross-check would double the work and bias

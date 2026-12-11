@@ -26,8 +26,7 @@ fn main() {
     let mut h = Plain;
     for bn in start..start + count {
         let Ok(loader) = BinLoader::new(Path::new(dir), bn) else { continue };
-        let chain_id = loader.raw_txs().first().and_then(|t| t.chain_id);
-        let mut evm = make_evm(&loader, chain_id);
+        let mut evm = make_evm(&loader);
         for tx in loader.raw_txs() {
             let is_dep = tx.tx_type == 0x7e;
             evm.0.ctx.tx = build_op_tx(tx);

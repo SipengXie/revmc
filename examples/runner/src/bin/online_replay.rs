@@ -1075,12 +1075,12 @@ fn run_block(
     loader: &BinLoader,
     mut run_tx: impl FnMut(&mut BenchEvm) -> TxOutcome,
 ) -> (Vec<Option<TxOutcome>>, EvmState) {
-    let chain_id = loader.raw_txs().first().and_then(|tx| tx.chain_id);
+    let chain_id = Some(loader.chain_id());
     let cfg = build_op_cfg(chain_id);
     let mut evm: BenchEvm = op_revm::OpEvm::new(
         OpCtx::<EmptyDB>::op()
             .with_cfg(cfg)
-            .with_db(loader.build_cache_db())
+            .with_block(loader.block_env()).with_db(loader.build_cache_db())
             .with_tx(OpTransaction::builder().build_fill()),
         (),
     );

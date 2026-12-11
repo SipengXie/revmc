@@ -214,8 +214,8 @@ pub struct ExecOutput {
 }
 
 pub fn exec_per_hash_single(
+    loader: &BinLoader,
     snapshot: &CacheDB<EmptyDB>,
-    chain_id: Option<u64>,
     tx_bin: &TxBin,
     functions: &Arc<HashMap<B256, RawEvmCompilerFn>>,
     target: &Arc<HashSet<B256>>,
@@ -228,7 +228,7 @@ pub fn exec_per_hash_single(
             target_hashes: target.clone(),
             frame_ns: Vec::with_capacity(8),
         };
-        let mut evm = bin_common::single_tx_evm(snapshot, chain_id, tx_bin);
+        let mut evm = bin_common::single_tx_evm(loader, snapshot, tx_bin);
         let _ = h.run(&mut evm);
     }
     let mut samples = Vec::with_capacity(rounds * 2);
@@ -239,7 +239,7 @@ pub fn exec_per_hash_single(
             target_hashes: target.clone(),
             frame_ns: Vec::with_capacity(8),
         };
-        let mut evm = bin_common::single_tx_evm(snapshot, chain_id, tx_bin);
+        let mut evm = bin_common::single_tx_evm(loader, snapshot, tx_bin);
         let _ = h.run(&mut evm);
         total_frames += h.frame_ns.len() as u64;
         samples.extend(h.frame_ns.drain(..).map(|n| n as f64));
@@ -249,8 +249,8 @@ pub fn exec_per_hash_single(
 }
 
 pub fn exec_skeleton_single(
+    loader: &BinLoader,
     snapshot: &CacheDB<EmptyDB>,
-    chain_id: Option<u64>,
     tx_bin: &TxBin,
     dispatch: &Arc<HashMap<B256, (EvmCompilerFn, Vec<u8>)>>,
     target: &Arc<HashSet<B256>>,
@@ -263,7 +263,7 @@ pub fn exec_skeleton_single(
             target_hashes: target.clone(),
             frame_ns: Vec::with_capacity(8),
         };
-        let mut evm = bin_common::single_tx_evm(snapshot, chain_id, tx_bin);
+        let mut evm = bin_common::single_tx_evm(loader, snapshot, tx_bin);
         let _ = h.run(&mut evm);
     }
     let mut samples = Vec::with_capacity(rounds * 2);
@@ -274,7 +274,7 @@ pub fn exec_skeleton_single(
             target_hashes: target.clone(),
             frame_ns: Vec::with_capacity(8),
         };
-        let mut evm = bin_common::single_tx_evm(snapshot, chain_id, tx_bin);
+        let mut evm = bin_common::single_tx_evm(loader, snapshot, tx_bin);
         let _ = h.run(&mut evm);
         total_frames += h.frame_ns.len() as u64;
         samples.extend(h.frame_ns.drain(..).map(|n| n as f64));
@@ -402,7 +402,6 @@ pub fn run_family_exec(
             return (empty(), empty(), empty());
         }
     };
-    let chain_id = loader.raw_txs().first().and_then(|tx| tx.chain_id);
     let tx_bin = &loader.raw_txs()[ti];
 
     // Load .so files
@@ -453,11 +452,11 @@ pub fn run_family_exec(
     let av_dispatch = Arc::new(av_dispatch);
 
     let ph =
-        exec_per_hash_single(&snapshot, chain_id, tx_bin, &per_hash_fns, &target, rounds, warmup);
+        exec_per_hash_single(&loader, &snapshot, tx_bin, &per_hash_fns, &target, rounds, warmup);
     let sk =
-        exec_skeleton_single(&snapshot, chain_id, tx_bin, &sk_dispatch, &target, rounds, warmup);
+        exec_skeleton_single(&loader, &snapshot, tx_bin, &sk_dispatch, &target, rounds, warmup);
     let av =
-        exec_skeleton_single(&snapshot, chain_id, tx_bin, &av_dispatch, &target, rounds, warmup);
+        exec_skeleton_single(&loader, &snapshot, tx_bin, &av_dispatch, &target, rounds, warmup);
 
     // Drop Arcs BEFORE `_ph_libs`/`_sk_lib`/`_av_lib` go out of scope so fn
     // pointers stay valid across the exec calls (libs live to the end of

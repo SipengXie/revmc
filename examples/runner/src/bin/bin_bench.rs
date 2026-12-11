@@ -53,21 +53,21 @@ fn run_block(
     functions: &Arc<HashMap<B256, RawEvmCompilerFn>>,
     collect_dispatch_stats: bool,
 ) -> Result<BlockResult, String> {
-    let chain_id = loader.raw_txs().first().and_then(|tx| tx.chain_id);
+    let chain_id = Some(loader.chain_id());
     let cfg = build_op_cfg(chain_id);
 
     let dummy_tx = OpTransaction::builder().build_fill();
     let mut native_evm: BenchEvm = {
         let ctx = OpCtx::<EmptyDB>::op()
             .with_cfg(cfg.clone())
-            .with_db(loader.build_cache_db())
+            .with_block(loader.block_env()).with_db(loader.build_cache_db())
             .with_tx(dummy_tx.clone());
         op_revm::OpEvm::new(ctx, ())
     };
     let mut jit_evm: BenchEvm = {
         let ctx = OpCtx::<EmptyDB>::op()
             .with_cfg(cfg)
-            .with_db(loader.build_cache_db())
+            .with_block(loader.block_env()).with_db(loader.build_cache_db())
             .with_tx(dummy_tx);
         op_revm::OpEvm::new(ctx, ())
     };

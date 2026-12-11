@@ -112,8 +112,7 @@ fn main() {
 
     for block in args.start_block..args.start_block + args.block_count {
         let Ok(loader) = BinLoader::new(&bench_dir, block) else { continue };
-        let chain_id = loader.raw_txs().first().and_then(|tx| tx.chain_id);
-        let mut evm = make_evm(&loader, chain_id);
+        let mut evm = make_evm(&loader);
         collector.block = block;
         for (i, tx_bin) in loader.raw_txs().iter().enumerate() {
             // Deposits are skipped by every exec driver; a rep tx must be

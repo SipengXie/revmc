@@ -76,14 +76,9 @@ fn u256_hex(v: U256) -> String {
 fn collect_accesses(
     tx_bin: &bin_common::TxBin,
     snapshot: &CacheDB<EmptyDB>,
-    chain_id: Option<u64>,
+    loader: &BinLoader,
 ) -> (Vec<Address>, Vec<StorageAccess>) {
-    let cfg = build_op_cfg(chain_id);
-    let dummy_tx = OpTransaction::builder().build_fill();
-    let mut evm: BenchEvm = {
-        let ctx = OpCtx::<EmptyDB>::op().with_cfg(cfg).with_db(snapshot.clone()).with_tx(dummy_tx);
-        op_revm::OpEvm::new(ctx, ())
-    };
+    let mut evm: BenchEvm = bin_common::evm_over(loader, snapshot.clone(), ());
     evm.0.ctx.tx = build_op_tx(tx_bin);
 
     let mut handler = NativeHandler;
@@ -118,14 +113,9 @@ fn collect_accesses(
 fn run_once_native(
     tx_bin: &bin_common::TxBin,
     snapshot: &CacheDB<EmptyDB>,
-    chain_id: Option<u64>,
+    loader: &BinLoader,
 ) -> Duration {
-    let cfg = build_op_cfg(chain_id);
-    let dummy_tx = OpTransaction::builder().build_fill();
-    let mut evm: BenchEvm = {
-        let ctx = OpCtx::<EmptyDB>::op().with_cfg(cfg).with_db(snapshot.clone()).with_tx(dummy_tx);
-        op_revm::OpEvm::new(ctx, ())
-    };
+    let mut evm: BenchEvm = bin_common::evm_over(loader, snapshot.clone(), ());
     evm.0.ctx.tx = build_op_tx(tx_bin);
 
     let mut handler = NativeHandler;
@@ -137,15 +127,10 @@ fn run_once_native(
 fn run_once_jit(
     tx_bin: &bin_common::TxBin,
     snapshot: &CacheDB<EmptyDB>,
-    chain_id: Option<u64>,
+    loader: &BinLoader,
     functions: Arc<HashMap<B256, RawEvmCompilerFn>>,
 ) -> Duration {
-    let cfg = build_op_cfg(chain_id);
-    let dummy_tx = OpTransaction::builder().build_fill();
-    let mut evm: BenchEvm = {
-        let ctx = OpCtx::<EmptyDB>::op().with_cfg(cfg).with_db(snapshot.clone()).with_tx(dummy_tx);
-        op_revm::OpEvm::new(ctx, ())
-    };
+    let mut evm: BenchEvm = bin_common::evm_over(loader, snapshot.clone(), ());
     evm.0.ctx.tx = build_op_tx(tx_bin);
 
     let mut handler = JitHandler { functions };
@@ -159,12 +144,12 @@ fn run_target_with_prefix_native(
     tx_index: usize,
     skip_deposits: bool,
 ) -> Duration {
-    let chain_id = loader.raw_txs().first().and_then(|tx| tx.chain_id);
+    let chain_id = Some(loader.chain_id());
     let cfg = build_op_cfg(chain_id);
     let dummy_tx = OpTransaction::builder().build_fill();
     let mut evm: BenchEvm = {
         let ctx =
-            OpCtx::<EmptyDB>::op().with_cfg(cfg).with_db(loader.build_cache_db()).with_tx(dummy_tx);
+            OpCtx::<EmptyDB>::op().with_cfg(cfg).with_block(loader.block_env()).with_db(loader.build_cache_db()).with_tx(dummy_tx);
         op_revm::OpEvm::new(ctx, ())
     };
 
@@ -196,12 +181,12 @@ fn run_target_with_prefix_jit(
     skip_deposits: bool,
     functions: Arc<HashMap<B256, RawEvmCompilerFn>>,
 ) -> Duration {
-    let chain_id = loader.raw_txs().first().and_then(|tx| tx.chain_id);
+    let chain_id = Some(loader.chain_id());
     let cfg = build_op_cfg(chain_id);
     let dummy_tx = OpTransaction::builder().build_fill();
     let mut evm: BenchEvm = {
         let ctx =
-            OpCtx::<EmptyDB>::op().with_cfg(cfg).with_db(loader.build_cache_db()).with_tx(dummy_tx);
+            OpCtx::<EmptyDB>::op().with_cfg(cfg).with_block(loader.block_env()).with_db(loader.build_cache_db()).with_tx(dummy_tx);
         op_revm::OpEvm::new(ctx, ())
     };
 
@@ -233,12 +218,12 @@ fn run_full_block_and_pick_tx(
     skip_deposits: bool,
     functions: Option<&Arc<HashMap<B256, RawEvmCompilerFn>>>,
 ) -> Option<Duration> {
-    let chain_id = loader.raw_txs().first().and_then(|tx| tx.chain_id);
+    let chain_id = Some(loader.chain_id());
     let cfg = build_op_cfg(chain_id);
     let dummy_tx = OpTransaction::builder().build_fill();
     let mut evm: BenchEvm = {
         let ctx =
-            OpCtx::<EmptyDB>::op().with_cfg(cfg).with_db(loader.build_cache_db()).with_tx(dummy_tx);
+            OpCtx::<EmptyDB>::op().with_cfg(cfg).with_block(loader.block_env()).with_db(loader.build_cache_db()).with_tx(dummy_tx);
         op_revm::OpEvm::new(ctx, ())
     };
 
@@ -269,12 +254,12 @@ fn run_full_block_target_only_timer(
     skip_deposits: bool,
     functions: Option<&Arc<HashMap<B256, RawEvmCompilerFn>>>,
 ) -> Option<Duration> {
-    let chain_id = loader.raw_txs().first().and_then(|tx| tx.chain_id);
+    let chain_id = Some(loader.chain_id());
     let cfg = build_op_cfg(chain_id);
     let dummy_tx = OpTransaction::builder().build_fill();
     let mut evm: BenchEvm = {
         let ctx =
-            OpCtx::<EmptyDB>::op().with_cfg(cfg).with_db(loader.build_cache_db()).with_tx(dummy_tx);
+            OpCtx::<EmptyDB>::op().with_cfg(cfg).with_block(loader.block_env()).with_db(loader.build_cache_db()).with_tx(dummy_tx);
         op_revm::OpEvm::new(ctx, ())
     };
 
@@ -323,7 +308,6 @@ fn main() {
     );
 
     let tx_bin = &loader.raw_txs()[args.tx_index];
-    let chain_id = tx_bin.chain_id;
 
     println!("=== single_tx_bench ===");
     println!("block: {}", args.block);
@@ -366,7 +350,7 @@ fn main() {
         .expect("build pre-tx snapshot");
 
     println!("[2/3] Collect accessed accounts/slots from one native run...");
-    let (accounts, slots) = collect_accesses(tx_bin, &pre_snapshot, chain_id);
+    let (accounts, slots) = collect_accesses(tx_bin, &pre_snapshot, &loader);
     println!("accessed_accounts: {}", accounts.len());
     for addr in &accounts {
         println!("  account {}", addr_hex(*addr));
@@ -398,14 +382,14 @@ fn main() {
     println!("jit_functions: {}", compiled.functions.len());
 
     for _ in 0..args.warmup {
-        let _ = run_once_native(tx_bin, &pre_snapshot, chain_id);
-        let _ = run_once_jit(tx_bin, &pre_snapshot, chain_id, compiled.functions.clone());
+        let _ = run_once_native(tx_bin, &pre_snapshot, &loader);
+        let _ = run_once_jit(tx_bin, &pre_snapshot, &loader, compiled.functions.clone());
     }
 
     let native_samples: Vec<Duration> =
-        (0..args.rounds).map(|_| run_once_native(tx_bin, &pre_snapshot, chain_id)).collect();
+        (0..args.rounds).map(|_| run_once_native(tx_bin, &pre_snapshot, &loader)).collect();
     let jit_samples: Vec<Duration> = (0..args.rounds)
-        .map(|_| run_once_jit(tx_bin, &pre_snapshot, chain_id, compiled.functions.clone()))
+        .map(|_| run_once_jit(tx_bin, &pre_snapshot, &loader, compiled.functions.clone()))
         .collect();
 
     let native_med = median_duration(native_samples.clone());

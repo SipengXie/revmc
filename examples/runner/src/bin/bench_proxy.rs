@@ -111,13 +111,13 @@ fn run_selected_txs(
     tx_indices: &[usize],
     functions: Option<&Arc<HashMap<B256, RawEvmCompilerFn>>>,
 ) -> (Duration, Vec<Duration>) {
-    let chain_id = loader.raw_txs().first().and_then(|tx| tx.chain_id);
+    let chain_id = Some(loader.chain_id());
     let cfg = build_op_cfg(chain_id);
     let dummy_tx = OpTransaction::builder().build_fill();
     let mut evm: BenchEvm = {
         let ctx = OpCtx::<EmptyDB>::op()
             .with_cfg(cfg)
-            .with_db(loader.build_cache_db())
+            .with_block(loader.block_env()).with_db(loader.build_cache_db())
             .with_tx(dummy_tx);
         op_revm::OpEvm::new(ctx, ())
     };
@@ -198,13 +198,13 @@ fn main() {
 
     // Phase 3: Trace all txs to find proxy-touching ones
     eprintln!("Tracing {} txs to find proxy-related ones ...", loader.tx_count());
-    let chain_id = loader.raw_txs().first().and_then(|tx| tx.chain_id);
+    let chain_id = Some(loader.chain_id());
     let cfg = build_op_cfg(chain_id);
     let dummy_tx = OpTransaction::builder().build_fill();
     let mut trace_evm: BenchEvm = {
         let ctx = OpCtx::<EmptyDB>::op()
             .with_cfg(cfg)
-            .with_db(loader.build_cache_db())
+            .with_block(loader.block_env()).with_db(loader.build_cache_db())
             .with_tx(dummy_tx);
         op_revm::OpEvm::new(ctx, ())
     };
@@ -331,13 +331,13 @@ fn main() {
     // Count how many times each proxy hash appears in traced txs
     let mut hash_call_counts: HashMap<B256, usize> = HashMap::new();
     {
-        let chain_id = loader.raw_txs().first().and_then(|tx| tx.chain_id);
+        let chain_id = Some(loader.chain_id());
         let cfg = build_op_cfg(chain_id);
         let dummy_tx = OpTransaction::builder().build_fill();
         let mut count_evm: BenchEvm = {
             let ctx = OpCtx::<EmptyDB>::op()
                 .with_cfg(cfg)
-                .with_db(loader.build_cache_db())
+                .with_block(loader.block_env()).with_db(loader.build_cache_db())
                 .with_tx(dummy_tx);
             op_revm::OpEvm::new(ctx, ())
         };

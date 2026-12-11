@@ -733,8 +733,7 @@ fn run_full_block(
     loader: &BinLoader,
     functions: Option<&Arc<HashMap<B256, JitFn>>>,
 ) -> Vec<Duration> {
-    let chain_id = loader.raw_txs().first().and_then(|tx| tx.chain_id);
-    let mut evm = make_evm(loader, chain_id);
+    let mut evm = make_evm(loader);
 
     let mut per_tx = Vec::with_capacity(loader.tx_count());
     for tx_bin in loader.raw_txs() {
@@ -763,8 +762,7 @@ fn run_full_block_timed(
     loader: &BinLoader,
     functions: &Arc<HashMap<B256, JitFn>>,
 ) -> HashMap<B256, Duration> {
-    let chain_id = loader.raw_txs().first().and_then(|tx| tx.chain_id);
-    let mut evm = make_evm(loader, chain_id);
+    let mut evm = make_evm(loader);
     let mut block_times: HashMap<B256, Duration> = HashMap::new();
 
     for tx_bin in loader.raw_txs() {

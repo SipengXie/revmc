@@ -132,11 +132,12 @@ fn main() {
     );
 
     // Build EVM with BranchCollector inspector
-    let cfg = build_op_cfg(loader.raw_txs().first().and_then(|tx| tx.chain_id));
+    let cfg = build_op_cfg(Some(loader.chain_id()));
     let db = loader.build_cache_db();
     let dummy_tx = OpTransaction::builder().build_fill();
     let ctx = OpCtx::<EmptyDB>::op()
         .with_cfg(cfg)
+        .with_block(loader.block_env())
         .with_db(db)
         .with_tx(dummy_tx);
     let collector = BranchCollector::new();
