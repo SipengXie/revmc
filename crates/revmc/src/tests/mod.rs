@@ -802,6 +802,25 @@ tests! {
                 assert_eq!(host.storage.get(&200_U256), Some(&100_U256));
             }),
         }),
+        // MLOAD at 203,968 grows memory to 6,375 words (98,501 gas), leaving
+        // 1,485 of the 100,000 test gas at the SSTORE: at most the stipend.
+        sstore_stipend_sentry(@raw {
+            bytecode: &[op::PUSH3, 0x03, 0x1C, 0xC0, op::MLOAD, op::POP, op::PUSH1, 1, op::PUSH1, 0, op::SSTORE],
+            expected_return: InstructionResult::ReentrancySentryOOG,
+            expected_stack: STACK_WHAT_INTERPRETER_SAYS,
+            expected_memory: MEMORY_WHAT_INTERPRETER_SAYS,
+            expected_gas: GAS_WHAT_INTERPRETER_SAYS,
+        }),
+        // 6,000 words (88,312 gas) leave 11,674, above the stipend.
+        sstore_above_stipend(@raw {
+            bytecode: &[op::PUSH3, 0x02, 0xED, 0xE0, op::MLOAD, op::POP, op::PUSH1, 1, op::PUSH1, 0, op::SSTORE],
+            expected_stack: STACK_WHAT_INTERPRETER_SAYS,
+            expected_memory: MEMORY_WHAT_INTERPRETER_SAYS,
+            expected_gas: GAS_WHAT_INTERPRETER_SAYS,
+            assert_host: Some(|host| {
+                assert_eq!(host.storage.get(&0_U256), Some(&1_U256));
+            }),
+        }),
         sstore_constantinople(@raw {
             bytecode: &[op::PC, op::PC, op::SSTORE, op::PC, op::COINBASE],
             spec_id: SpecId::CONSTANTINOPLE,

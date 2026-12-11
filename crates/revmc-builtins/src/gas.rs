@@ -78,55 +78,6 @@ pub const fn sload_cost(spec_id: SpecId, is_cold: bool) -> u64 {
     }
 }
 
-/// Calculate SSTORE gas cost.
-#[inline]
-pub fn sstore_cost(
-    spec_id: SpecId,
-    result: &SStoreResult,
-    remaining_gas: u64,
-    is_cold: bool,
-) -> Option<u64> {
-    if spec_id.is_enabled_in(SpecId::BERLIN) {
-        let base = if is_cold { COLD_SLOAD_COST } else { 0 };
-        let cost = if result.original_value == result.new_value {
-            WARM_STORAGE_READ_COST
-        } else if result.original_value == result.present_value {
-            if result.original_value.is_zero() {
-                SSTORE_SET
-            } else {
-                WARM_SSTORE_RESET
-            }
-        } else {
-            WARM_STORAGE_READ_COST
-        };
-        Some(base.saturating_add(cost))
-    } else if spec_id.is_enabled_in(SpecId::ISTANBUL) {
-        let stipend = 2300;
-        if remaining_gas <= stipend {
-            return None;
-        }
-        let cost = if result.original_value == result.new_value {
-            ISTANBUL_SLOAD_GAS
-        } else if result.original_value == result.present_value {
-            if result.original_value.is_zero() {
-                SSTORE_SET
-            } else {
-                SSTORE_RESET
-            }
-        } else {
-            ISTANBUL_SLOAD_GAS
-        };
-        Some(cost)
-    } else {
-        let cost = if result.present_value.is_zero() && !result.new_value.is_zero() {
-            SSTORE_SET
-        } else {
-            SSTORE_RESET
-        };
-        Some(cost)
-    }
-}
-
 /// Calculate SSTORE refund.
 #[inline]
 pub fn sstore_refund(spec_id: SpecId, result: &SStoreResult) -> i64 {

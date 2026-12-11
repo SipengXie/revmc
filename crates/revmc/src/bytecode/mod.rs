@@ -573,7 +573,7 @@ impl InstData {
     /// Note that this does not include CALL and CREATE.
     #[inline]
     pub(crate) fn requires_gasleft(&self, spec_id: SpecId) -> bool {
-        // For SSTORE, see `revm_interpreter::gas::sstore_cost`.
+        // SSTORE checks gasleft against the call stipend (EIP-1706).
         self.opcode == op::GAS
             || (self.opcode == op::SSTORE && spec_id.is_enabled_in(SpecId::ISTANBUL))
     }

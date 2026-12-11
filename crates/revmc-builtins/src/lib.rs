@@ -483,7 +483,13 @@ pub unsafe extern "C" fn __revmc_builtin_sstore(
     let state =
         try_opt!(ecx.host.sstore(ecx.input.target_address, index.to_u256(), value.to_u256()));
 
-    gas_opt!(ecx, gas::sstore_cost(spec_id, &state.data, ecx.gas.remaining(), state.is_cold));
+    // EIP-1706, kept by EIP-2200 and EIP-2929: SSTORE fails once gasleft is at
+    // most the call stipend. The gas section ends at SSTORE, so `remaining` is
+    // exact here.
+    if spec_id.is_enabled_in(SpecId::ISTANBUL) && ecx.gas.remaining() <= gas::CALL_STIPEND {
+        return InstructionResult::ReentrancySentryOOG;
+    }
+    gas!(ecx, gas::sstore_cost(spec_id, &state.data, state.is_cold));
     ecx.gas.record_refund(gas::sstore_refund(spec_id, &state.data));
     InstructionResult::Stop
 }
