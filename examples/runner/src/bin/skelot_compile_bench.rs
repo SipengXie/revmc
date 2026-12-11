@@ -8,6 +8,9 @@ mod bin_common;
 #[allow(dead_code)]
 mod skelot_common;
 
+#[path = "../variant_sets.rs"]
+mod variant_sets;
+
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -18,8 +21,8 @@ use clap::Parser;
 use revm::primitives::B256;
 use revmc::emse::{bytecode_view, group_skeleton_families, GroupingStats, SkeletonMode};
 use revmc::skeleton::{
-    analyze_skeleton_group_with_mode, members_conflict_static_jumps, ClassifyMode,
-    SkeletonVariance,
+    analyze_skeleton_group_with_mask, analyze_skeleton_group_with_mode, extract_push_immediates,
+    mask_from_ordinals, members_conflict_static_jumps, ClassifyMode, SkeletonVariance,
 };
 use revmc::OptimizationLevel;
 use serde::{Deserialize, Serialize};
@@ -37,15 +40,24 @@ struct Args {
     start_block: u64,
     #[arg(long, default_value_t = 10000)]
     block_count: u64,
-    #[arg(long, default_value = "both")]
-    mode: String,
+    #[arg(long, value_enum, default_value = "both")]
+    mode: RunMode,
     #[arg(long, default_value = "current")]
     skeleton_mode: SkeletonMode,
     /// PUSH classification: "auto" (cross-instance comparison) or
     /// "force-all-variant" (ablation: every non-skip-logic PUSH via data
     /// table). Artifacts land in a separate cache subdir per combination.
+    /// Explicit masks come from `--variant-sets` instead.
     #[arg(long, default_value = "auto")]
     classify_mode: ClassifyMode,
+    /// Variant-set file (`skelot-variant-sets/1`): compile each listed
+    /// family with the label's explicit mask into `skelot_<mode>_<label>/`.
+    /// Families a label does not list are not compiled for that label.
+    #[arg(long)]
+    variant_sets: Option<String>,
+    /// Comma-separated labels to compile from `--variant-sets` (default: all).
+    #[arg(long, value_delimiter = ',')]
+    variant_labels: Vec<String>,
     #[arg(long, default_value = "block_38004930")]
     scope: String,
     #[arg(long)]
@@ -56,6 +68,45 @@ struct Args {
     resume: bool,
     #[arg(long)]
     out: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum RunMode {
+    PerHash,
+    Skeleton,
+    Both,
+}
+
+/// How family variance is decided for one skeleton arm.
+enum Classification<'a> {
+    Mode(ClassifyMode),
+    /// One label of a variant-set file: skel hash -> variant ordinals.
+    Explicit { label: &'a str, masks: &'a HashMap<u64, Vec<u32>> },
+}
+
+impl Classification<'_> {
+    /// Record mode / sidecar mode: the label rides along so several labels
+    /// can share one output file.
+    fn record_mode(&self) -> String {
+        match self {
+            Classification::Mode(_) => "skelot".into(),
+            Classification::Explicit { label, .. } => format!("skelot:{label}"),
+        }
+    }
+
+    fn classify_tag(&self) -> String {
+        match self {
+            Classification::Mode(m) => m.as_str().into(),
+            Classification::Explicit { label, .. } => variant_sets::explicit_classify_tag(label),
+        }
+    }
+
+    fn cache_tag(&self) -> Option<&str> {
+        match self {
+            Classification::Mode(_) => None,
+            Classification::Explicit { label, .. } => Some(label),
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -82,6 +133,10 @@ struct GroupingStatsOut {
     static_jump_degraded_families: usize,
     #[serde(default)]
     static_jump_degraded_members: usize,
+    /// Explicit-mask runs: realized families the label gives no mask for
+    /// (not compiled under this label).
+    #[serde(default)]
+    unlisted_families: usize,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -261,6 +316,7 @@ struct SkeletonRunOutcome {
     per_hash_units: usize,
     static_jump_degraded_families: usize,
     static_jump_degraded_members: usize,
+    unlisted_families: usize,
 }
 
 fn run_skeleton(
@@ -269,9 +325,12 @@ fn run_skeleton(
     threads: usize,
     resume: bool,
     skeleton_mode: SkeletonMode,
-    classify_mode: ClassifyMode,
+    classify: &Classification,
     sidecar: &UnitSidecar,
 ) -> SkeletonRunOutcome {
+    let record_mode = classify.record_mode();
+    let record_mode = record_mode.as_str();
+    let cache_tag = classify.cache_tag();
     let opt = OptimizationLevel::Aggressive;
 
     // Grouping with in-bucket skeleton-byte verification; under EMSE the
@@ -294,12 +353,31 @@ fn run_skeleton(
         stats.collision_groups_split
     );
 
+    if let Classification::Explicit { label, masks } = classify {
+        // A mask for a skeleton this window does not group as a family means
+        // the file was derived from another corpus or window.
+        let known: std::collections::HashSet<u64> =
+            grouping.families.iter().map(|f| f.skel_hash).collect();
+        let unknown: Vec<String> = masks
+            .keys()
+            .filter(|h| !known.contains(h))
+            .map(|h| format!("{h:016x}"))
+            .collect();
+        assert!(
+            unknown.is_empty(),
+            "label {label}: {} masks name skeletons that are not families in this window: {:?}",
+            unknown.len(),
+            &unknown[..unknown.len().min(10)]
+        );
+    }
+
     // Analyze variance over the mode's bytecode view (EMSE: stripped).
     // Families whose members jump to different static targets cannot share
     // one artifact (the backend folds those jumps at compile time) — degrade
     // them to per-hash up front instead of panicking in apply_variance.
     let mut static_jump_degraded_families = 0usize;
     let mut static_jump_degraded_members = 0usize;
+    let mut unlisted_families = 0usize;
     let variances: Vec<(u64, Vec<B256>, SkeletonVariance)> = grouping
         .families
         .into_iter()
@@ -309,7 +387,6 @@ fn run_skeleton(
                 .iter()
                 .map(|h| bytecode_view(&contracts[h], skeleton_mode))
                 .collect();
-            let variance = analyze_skeleton_group_with_mode(&views, classify_mode);
             if members_conflict_static_jumps(&views) {
                 eprintln!(
                     "  skel {:016x}: {} members degraded to per-hash (variant PUSH feeds a static jump)",
@@ -321,11 +398,34 @@ fn run_skeleton(
                 singletons.extend(family.members);
                 return None;
             }
+            let variance = match classify {
+                Classification::Mode(mode) => analyze_skeleton_group_with_mode(&views, *mode),
+                Classification::Explicit { label, masks } => {
+                    let Some(ordinals) = masks.get(&family.skel_hash) else {
+                        unlisted_families += 1;
+                        return None;
+                    };
+                    // The artifact depends only on the representative and the
+                    // mask; intermediate (online) masks need not cover every
+                    // member, so member agreement is checked by the registry
+                    // build, not here.
+                    let mask = mask_from_ordinals(ordinals, extract_push_immediates(views[0]).len())
+                        .and_then(|mask| {
+                            analyze_skeleton_group_with_mask(&views[..1], ClassifyMode::Explicit, Some(&mask))
+                        });
+                    mask.unwrap_or_else(|e| {
+                        panic!("label {label}: family {:016x}: {e}", family.skel_hash)
+                    })
+                }
+            };
             Some((family.skel_hash, family.members, variance))
         })
         .collect();
     let per_hash_units = singletons.len();
     let realized_families = variances.len();
+    if unlisted_families > 0 {
+        eprintln!("  {unlisted_families} families have no mask under this label and are not compiled");
+    }
     if static_jump_degraded_families > 0 {
         eprintln!(
             "  static-jump degradations: {} families ({} members) -> per-hash",
@@ -335,7 +435,7 @@ fn run_skeleton(
 
     if !resume {
         for (sh, _, _) in &variances {
-            let a = skeleton_paths(cache_dir, *sh, opt);
+            let a = skeleton_paths(cache_dir, *sh, opt, cache_tag);
             let _ = fs::remove_file(&a.object);
             let _ = fs::remove_file(&a.library);
         }
@@ -375,7 +475,7 @@ fn run_skeleton(
             let resumed_ref = &resumed;
             s.spawn(move || {
                 for (skel_hash, member_hashes, variance) in chunk {
-                    let a = skeleton_paths(cache_dir, skel_hash, opt);
+                    let a = skeleton_paths(cache_dir, skel_hash, opt, cache_tag);
                     if resume && a.library.exists() {
                         // Same rule as the per-hash arm: a skipped unit carries
                         // no timing, otherwise a resumed SkelOT arm would be
@@ -404,7 +504,7 @@ fn run_skeleton(
                             let o_size = fs::metadata(&a.object).map(|m| m.len()).unwrap_or(0);
                             compiled_ref.lock().unwrap().push((member_hashes[0], dur, o_size));
                             sidecar.record(
-                                "skelot",
+                                record_mode,
                                 &format!("skel_{skel_hash:016x}"),
                                 dur * 1000.0,
                                 o_size,
@@ -441,7 +541,7 @@ fn run_skeleton(
                                 let o_size = fs::metadata(&a.object).map(|m| m.len()).unwrap_or(0);
                                 compiled_ref.lock().unwrap().push((*hash, dur, o_size));
                                 sidecar.record(
-                                    "skelot",
+                                    record_mode,
                                     &format!("0x{}", hex::encode(hash)),
                                     dur * 1000.0,
                                     o_size,
@@ -490,7 +590,7 @@ fn run_skeleton(
                     let dur = t0.elapsed().as_secs_f64();
                     let o_size = fs::metadata(&a.object).map(|m| m.len()).unwrap_or(0);
                     compiled_ref.lock().unwrap().push((hash, dur, o_size));
-                    sidecar.record("skelot", &format!("0x{}", hex::encode(hash)), dur * 1000.0, o_size);
+                    sidecar.record(record_mode, &format!("0x{}", hex::encode(hash)), dur * 1000.0, o_size);
                     let done = single_done_ref.fetch_add(1, Ordering::Relaxed) + 1;
                     if done % 500 == 0 {
                         eprintln!(
@@ -521,12 +621,44 @@ fn run_skeleton(
         per_hash_units,
         static_jump_degraded_families,
         static_jump_degraded_members,
+        unlisted_families,
     }
 }
 
 fn main() {
     let args = Args::parse();
     let classify_mode = args.classify_mode;
+    assert!(
+        classify_mode != ClassifyMode::Explicit,
+        "explicit masks come from --variant-sets, not --classify-mode"
+    );
+    let variant_sets =
+        args.variant_sets.as_deref().map(|p| variant_sets::load_variant_sets(p, args.skeleton_mode));
+    let labels: Vec<String> = match &variant_sets {
+        None => {
+            assert!(args.variant_labels.is_empty(), "--variant-labels needs --variant-sets");
+            Vec::new()
+        }
+        Some(vs) => {
+            assert_eq!(
+                classify_mode,
+                ClassifyMode::Auto,
+                "--variant-sets replaces --classify-mode; leave it at auto"
+            );
+            assert!(
+                args.mode == RunMode::Skeleton,
+                "--variant-sets compiles family artifacts only; use --mode skeleton"
+            );
+            if args.variant_labels.is_empty() {
+                vs.labels.keys().cloned().collect()
+            } else {
+                for l in &args.variant_labels {
+                    vs.label(l);
+                }
+                args.variant_labels.clone()
+            }
+        }
+    };
     let contracts =
         collect_bytecodes(Path::new(&args.bench_dir), args.start_block, args.block_count);
     eprintln!("Collected {} compilable bytecodes", contracts.len());
@@ -534,7 +666,7 @@ fn main() {
     fs::create_dir_all(&cache_dir).expect("mk cache");
     let sidecar = UnitSidecar::open(&args.out);
 
-    if args.mode == "per-hash" || args.mode == "both" {
+    if matches!(args.mode, RunMode::PerHash | RunMode::Both) {
         let ph_cache = cache_dir.join("per_hash");
         fs::create_dir_all(&ph_cache).ok();
         let (items, total) =
@@ -557,51 +689,70 @@ fn main() {
             grouping: None,
         });
     }
-    if args.mode == "skeleton" || args.mode == "both" {
-        let sk_cache = cache_dir.join(match (args.skeleton_mode, classify_mode) {
-            (SkeletonMode::Current, ClassifyMode::Auto) => "skelot",
-            (SkeletonMode::Emse, ClassifyMode::Auto) => "skelot_emse",
-            (SkeletonMode::Current, ClassifyMode::ForceAllVariant) => "skelot_forced",
-            (SkeletonMode::Emse, ClassifyMode::ForceAllVariant) => "skelot_emse_forced",
-        });
-        fs::create_dir_all(&sk_cache).ok();
-        let run = run_skeleton(
-            &contracts,
-            &sk_cache,
-            args.threads,
-            args.resume,
-            args.skeleton_mode,
-            classify_mode,
-            &sidecar,
-        );
-        let total_o: u64 = run.items.iter().map(|(_, _, s)| *s).sum();
-        append_record_now(&args.out, CompileRecord {
-            scope: args.scope.clone(),
-            mode: "skelot".into(),
-            n_units: run.items.len(),
-            total_compile_seconds: run.total_seconds,
-            total_o_bytes: total_o,
-            per_unit_ms: run.items.iter().map(|(_, d, _)| d * 1000.0).collect(),
-            per_unit_o_bytes: run.items.iter().map(|(_, _, s)| *s).collect(),
-            compile_unit_hashes: run
-                .items
+    if matches!(args.mode, RunMode::Skeleton | RunMode::Both) {
+        let arms: Vec<(PathBuf, Classification)> = match &variant_sets {
+            None => {
+                let dir = match (args.skeleton_mode, classify_mode) {
+                    (SkeletonMode::Current, ClassifyMode::Auto) => "skelot",
+                    (SkeletonMode::Emse, ClassifyMode::Auto) => "skelot_emse",
+                    (SkeletonMode::Current, ClassifyMode::ForceAllVariant) => "skelot_forced",
+                    (SkeletonMode::Emse, ClassifyMode::ForceAllVariant) => "skelot_emse_forced",
+                    (_, ClassifyMode::Explicit) => unreachable!("rejected above"),
+                };
+                vec![(cache_dir.join(dir), Classification::Mode(classify_mode))]
+            }
+            Some(vs) => labels
                 .iter()
-                .map(|(h, _, _)| format!("0x{}", hex::encode(h)))
+                .map(|l| {
+                    (
+                        cache_dir.join(variant_sets::label_cache_dir_name(args.skeleton_mode, l)),
+                        Classification::Explicit { label: l, masks: vs.label(l) },
+                    )
+                })
                 .collect(),
-            per_family: Some(run.families),
-            fallback_count: run.fallback_count,
-            grouping: Some(GroupingStatsOut {
-                skeleton_mode: args.skeleton_mode.as_str().to_string(),
-                classify_mode: classify_mode.as_str().to_string(),
-                realized_families: run.realized_families,
-                per_hash_units: run.per_hash_units,
-                g1_rejected_skeletons: run.stats.g1_rejected_skeletons,
-                g1_rejected_members: run.stats.g1_rejected_members,
-                g2_rejected_members: run.stats.g2_rejected_members,
-                collision_groups_split: run.stats.collision_groups_split,
-                static_jump_degraded_families: run.static_jump_degraded_families,
-                static_jump_degraded_members: run.static_jump_degraded_members,
-            }),
-        });
+        };
+        for (sk_cache, classify) in arms {
+            eprintln!("  skeleton arm: {} -> {}", classify.classify_tag(), sk_cache.display());
+            fs::create_dir_all(&sk_cache).ok();
+            let run = run_skeleton(
+                &contracts,
+                &sk_cache,
+                args.threads,
+                args.resume,
+                args.skeleton_mode,
+                &classify,
+                &sidecar,
+            );
+            let total_o: u64 = run.items.iter().map(|(_, _, s)| *s).sum();
+            append_record_now(&args.out, CompileRecord {
+                scope: args.scope.clone(),
+                mode: classify.record_mode(),
+                n_units: run.items.len(),
+                total_compile_seconds: run.total_seconds,
+                total_o_bytes: total_o,
+                per_unit_ms: run.items.iter().map(|(_, d, _)| d * 1000.0).collect(),
+                per_unit_o_bytes: run.items.iter().map(|(_, _, s)| *s).collect(),
+                compile_unit_hashes: run
+                    .items
+                    .iter()
+                    .map(|(h, _, _)| format!("0x{}", hex::encode(h)))
+                    .collect(),
+                per_family: Some(run.families),
+                fallback_count: run.fallback_count,
+                grouping: Some(GroupingStatsOut {
+                    skeleton_mode: args.skeleton_mode.as_str().to_string(),
+                    classify_mode: classify.classify_tag(),
+                    realized_families: run.realized_families,
+                    per_hash_units: run.per_hash_units,
+                    g1_rejected_skeletons: run.stats.g1_rejected_skeletons,
+                    g1_rejected_members: run.stats.g1_rejected_members,
+                    g2_rejected_members: run.stats.g2_rejected_members,
+                    collision_groups_split: run.stats.collision_groups_split,
+                    static_jump_degraded_families: run.static_jump_degraded_families,
+                    static_jump_degraded_members: run.static_jump_degraded_members,
+                    unlisted_families: run.unlisted_families,
+                }),
+            });
+        }
     }
 }

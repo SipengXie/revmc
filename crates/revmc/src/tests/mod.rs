@@ -36,7 +36,12 @@ fn skeleton_admission_matches_existing_data_table_semantics() {
     let b = &[op::PUSH1, 0x11, op::PUSH1, 0x02, op::PUSH1, 0xaa, op::STOP];
 
     let variance = skeleton::analyze_skeleton_group(&[a, b]);
-    let descriptor = skeleton_admission::AdmissionDescriptor::from_bytecode(42, a, &variance);
+    let descriptor = skeleton_admission::AdmissionDescriptor::from_bytecode(
+        42,
+        a,
+        &variance,
+        skeleton_admission::DescriptorSource::Widening,
+    );
     let admitted = skeleton_admission::check_admission(42, b, &descriptor).unwrap();
     let expected = skeleton::build_data_table(b, &variance);
 

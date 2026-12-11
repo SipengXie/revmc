@@ -10,6 +10,9 @@ mod bin_common;
 #[path = "../skelot_common.rs"]
 mod skelot_common;
 
+#[path = "../variant_sets.rs"]
+mod variant_sets;
+
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -112,6 +115,20 @@ struct Cli {
     /// window split (halves, quartiles, sliding) becomes offline work.
     #[arg(long)]
     per_block_out: Option<String>,
+    /// Variant-set file (`skelot-variant-sets/1`). With `--variant-label`,
+    /// families are classified by that label's explicit masks: the registry
+    /// is built as `skeleton_registry_full_<mode>_<label>.bin` (or, with
+    /// `--registry`, checked against the masks), and `--skeleton-cache` must
+    /// be the label's `skelot_<mode>_<label>` directory.
+    #[arg(long, requires = "variant_label")]
+    variant_sets: Option<String>,
+    /// Label inside `--variant-sets`.
+    #[arg(long, requires = "variant_sets")]
+    variant_label: Option<String>,
+    /// Build (and save next to `--out`) the family registry, then exit
+    /// without loading artifacts or running blocks.
+    #[arg(long, default_value_t = false, requires = "out")]
+    build_registry_only: bool,
 }
 
 #[path = "../perf_events.rs"]
@@ -181,9 +198,63 @@ fn execute_block_timed(
 fn main() {
     let cli = Cli::parse();
     let bench_dir = Path::new(&cli.bench_dir);
-    let classify_mode = cli.classify_mode;
     let per_hash_cache = PathBuf::from(&cli.per_hash_cache);
     let skeleton_cache = PathBuf::from(&cli.skeleton_cache);
+    let variant_sets = cli
+        .variant_sets
+        .as_deref()
+        .map(|p| variant_sets::load_variant_sets(p, cli.skeleton_mode));
+    let explicit = match (&variant_sets, cli.variant_label.as_deref()) {
+        (Some(vs), Some(label)) => {
+            Some(vs_perhash_families::ExplicitMasks { label, masks: vs.label(label) })
+        }
+        _ => None,
+    };
+    let classify_mode = match explicit {
+        Some(ex) => {
+            assert_eq!(
+                cli.classify_mode,
+                ClassifyMode::Auto,
+                "--variant-label replaces --classify-mode; leave it at auto"
+            );
+            // The artifacts must come from the same label as the masks.
+            let want = variant_sets::label_cache_dir_name(cli.skeleton_mode, ex.label);
+            let have = skeleton_cache.file_name().map(|n| n.to_string_lossy().into_owned());
+            assert!(
+                have.as_deref() == Some(want.as_str()),
+                "--skeleton-cache {} is not the {want} directory of label {}",
+                skeleton_cache.display(),
+                ex.label
+            );
+            ClassifyMode::Explicit
+        }
+        None => {
+            assert_ne!(
+                cli.classify_mode,
+                ClassifyMode::Explicit,
+                "explicit masks come from --variant-sets/--variant-label"
+            );
+            cli.classify_mode
+        }
+    };
+    let skeleton_tag = explicit.map(|ex| ex.label);
+
+    if cli.build_registry_only {
+        assert!(cli.registry.is_none(), "--build-registry-only builds a registry; drop --registry");
+        let analyzed = load_or_build_families(
+            None,
+            cli.out.as_deref(),
+            bench_dir,
+            cli.start_block,
+            cli.block_count,
+            cli.skeleton_mode,
+            classify_mode,
+            explicit,
+            Instant::now(),
+        );
+        println!("registry built for {} families; exiting (--build-registry-only)", analyzed.len());
+        return;
+    }
 
     let block_numbers: Vec<u64> = (0..cli.block_count)
         .step_by((cli.sample_every as usize).max(1))
@@ -269,6 +340,7 @@ fn main() {
         cli.block_count,
         cli.skeleton_mode,
         classify_mode,
+        explicit,
         t1,
     );
 
@@ -284,7 +356,8 @@ fn main() {
 
     if mode_skeleton {
         for g in &analyzed {
-            let arts = skelot_common::skeleton_paths(&skeleton_cache, g.skel_hash, OPT);
+            let arts =
+                skelot_common::skeleton_paths(&skeleton_cache, g.skel_hash, OPT, skeleton_tag);
             match load_skeleton_so(&arts.library, &arts.symbol) {
                 Ok((raw_fn, lib)) => {
                     skeleton_libs.push(lib);

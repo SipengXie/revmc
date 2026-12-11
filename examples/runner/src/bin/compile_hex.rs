@@ -307,7 +307,7 @@ fn compile_with_skeleton(
     let mut skel_to_compile: Vec<(u64, Vec<(B256, Vec<u8>)>, SkeletonVariance)> = Vec::new();
     let mut skel_cached = 0usize;
     for (skel_hash, members, variance) in &group_variances {
-        let SkeletonArtifacts { library, .. } = skeleton_paths(cache_dir, *skel_hash, opt);
+        let SkeletonArtifacts { library, .. } = skeleton_paths(cache_dir, *skel_hash, opt, None);
         if library.exists() {
             skel_cached += 1;
         } else {
@@ -383,7 +383,7 @@ fn compile_with_skeleton(
                             }
                             Job::Skeleton(skel_hash, members, variance) => {
                                 let SkeletonArtifacts { symbol, object, library } =
-                                    skeleton_paths(cache_dir, skel_hash, opt);
+                                    skeleton_paths(cache_dir, skel_hash, opt, None);
                                 let representative = members[0].1.clone();
                                 // catch_unwind: skeleton compiler may panic on certain bytecodes
                                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -466,7 +466,7 @@ fn compile_with_skeleton(
     let registry_groups: Vec<RegistryGroup> = group_variances
         .iter()
         .filter(|(skel_hash, _, _)| {
-            let SkeletonArtifacts { library, .. } = skeleton_paths(cache_dir, *skel_hash, opt);
+            let SkeletonArtifacts { library, .. } = skeleton_paths(cache_dir, *skel_hash, opt, None);
             library.exists()
         })
         .map(|(skel_hash, members, variance)| {
