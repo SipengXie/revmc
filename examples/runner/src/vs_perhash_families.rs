@@ -5,12 +5,24 @@
 //! used at compile time — a different member set produces wrong data-table
 //! slot assignments and silent correctness bugs.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::time::Instant;
 
 use revm::primitives::B256;
 use revmc::emse::{bytecode_view, group_skeleton_families, SkeletonMode};
-use revmc::skeleton::{analyze_skeleton_group_with_mode, build_data_table, ClassifyMode};
+use revmc::skeleton::{
+    analyze_skeleton_group_with_mask, analyze_skeleton_group_with_mode, build_data_table,
+    extract_push_immediates, mask_from_ordinals, variant_ordinals, ClassifyMode,
+};
+
+/// One label of a variant-set file: the run classifies every family with
+/// the label's explicit mask instead of a [`ClassifyMode`].
+#[derive(Clone, Copy)]
+pub struct ExplicitMasks<'a> {
+    pub label: &'a str,
+    pub masks: &'a HashMap<u64, Vec<u32>>,
+}
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct RegistryEntry {
@@ -67,9 +79,23 @@ pub fn load_or_build_families(
     block_count: u64,
     skeleton_mode: SkeletonMode,
     classify_mode: ClassifyMode,
+    explicit: Option<ExplicitMasks>,
     t1: Instant,
 ) -> Vec<AnalyzedGroup> {
     let analyzed: Vec<AnalyzedGroup>;
+    // Registry fingerprint of this run: the classify mode, or the label for
+    // explicit masks (carried in the existing string field because the
+    // registry is positional bincode and cannot gain a field).
+    let classify_tag = match explicit {
+        Some(e) => {
+            assert_eq!(classify_mode, ClassifyMode::Explicit, "explicit masks need ClassifyMode::Explicit");
+            crate::variant_sets::explicit_classify_tag(e.label)
+        }
+        None => {
+            assert_ne!(classify_mode, ClassifyMode::Explicit, "ClassifyMode::Explicit needs a variant-set label");
+            classify_mode.as_str().to_string()
+        }
+    };
 
     if let Some(registry_path) = registry {
         // Fast path: load pre-built registry with cached data tables
@@ -103,7 +129,7 @@ pub fn load_or_build_families(
         // Fingerprint check: a registry built under different flags carries
         // data tables whose slot layout does not match this run's artifacts.
         if let Some(e) = entries.iter().find(|e| {
-            e.skeleton_mode != skeleton_mode.as_str() || e.classify_mode != classify_mode.as_str()
+            e.skeleton_mode != skeleton_mode.as_str() || e.classify_mode != classify_tag
         }) {
             panic!(
                 "registry {} was built for skeleton_mode={} classify_mode={}, but this run uses {}/{} — rebuild without --registry",
@@ -111,7 +137,29 @@ pub fn load_or_build_families(
                 e.skeleton_mode,
                 e.classify_mode,
                 skeleton_mode.as_str(),
-                classify_mode.as_str()
+                classify_tag
+            );
+        }
+        // Explicit labels: the registry's layout must be exactly the file's
+        // mask, family by family, or the tables would not match the artifacts
+        // compiled from that file.
+        if let Some(ex) = explicit {
+            for e in &entries {
+                let mask = ex.masks.get(&e.skel_hash).unwrap_or_else(|| {
+                    panic!("registry {registry_path}: family {:016x} has no mask under label {}", e.skel_hash, ex.label)
+                });
+                let have = variant_ordinals(&variance_from_registry(e));
+                assert!(
+                    &have == mask,
+                    "registry {registry_path}: family {:016x} layout differs from label {}'s mask",
+                    e.skel_hash,
+                    ex.label
+                );
+            }
+            println!(
+                "  registry layouts match label {} for all {} families",
+                ex.label,
+                entries.len()
             );
         }
 
@@ -237,7 +285,6 @@ pub fn load_or_build_families(
                     .iter()
                     .map(|h| bytecode_view(&all_codes[h], skeleton_mode))
                     .collect();
-                let variance = analyze_skeleton_group_with_mode(&views, classify_mode);
                 // Mirror the compile driver: families whose members jump to
                 // different static targets are degraded to per-hash and never
                 // skeleton-dispatched, so they drop out of the comparison.
@@ -249,6 +296,23 @@ pub fn load_or_build_families(
                     );
                     return None;
                 }
+                let variance = match explicit {
+                    None => analyze_skeleton_group_with_mode(&views, classify_mode),
+                    // Every member runs on the label's artifact, so all of them
+                    // must agree at the positions the mask keeps baked.
+                    Some(ex) => {
+                        let ordinals = ex.masks.get(&family.skel_hash).unwrap_or_else(|| {
+                            panic!("label {}: family {:016x} has no mask", ex.label, family.skel_hash)
+                        });
+                        mask_from_ordinals(ordinals, extract_push_immediates(views[0]).len())
+                            .and_then(|mask| {
+                                analyze_skeleton_group_with_mask(&views, ClassifyMode::Explicit, Some(&mask))
+                            })
+                            .unwrap_or_else(|e| {
+                                panic!("label {}: family {:016x}: {e}", ex.label, family.skel_hash)
+                            })
+                    }
+                };
                 let members: Vec<(B256, Vec<u8>)> =
                     family.members.into_iter().map(|h| (h, all_codes[&h].clone())).collect();
                 Some(AnalyzedGroup { skel_hash: family.skel_hash, members, variance, cached_data_tables: None })
@@ -265,19 +329,31 @@ pub fn load_or_build_families(
         // Both boundary and classify mode get their own filename: member
         // sets, variance, and data tables are specific to the
         // (skeleton_mode, classify_mode) combination and must never cross.
-        let registry_file_name = match (skeleton_mode, classify_mode) {
-            (SkeletonMode::Current, ClassifyMode::Auto) => "skeleton_registry_full.bin",
-            (SkeletonMode::Emse, ClassifyMode::Auto) => "skeleton_registry_full_emse.bin",
-            (SkeletonMode::Current, ClassifyMode::ForceAllVariant) => {
-                "skeleton_registry_full_forced.bin"
+        let registry_file_name = match (skeleton_mode, classify_mode, explicit) {
+            (_, ClassifyMode::Explicit, Some(ex)) => {
+                crate::variant_sets::label_registry_file_name(skeleton_mode, ex.label)
             }
-            (SkeletonMode::Emse, ClassifyMode::ForceAllVariant) => {
-                "skeleton_registry_full_emse_forced.bin"
+            (SkeletonMode::Current, ClassifyMode::Auto, None) => "skeleton_registry_full.bin".into(),
+            (SkeletonMode::Emse, ClassifyMode::Auto, None) => "skeleton_registry_full_emse.bin".into(),
+            (SkeletonMode::Current, ClassifyMode::ForceAllVariant, None) => {
+                "skeleton_registry_full_forced.bin".into()
             }
+            (SkeletonMode::Emse, ClassifyMode::ForceAllVariant, None) => {
+                "skeleton_registry_full_emse_forced.bin".into()
+            }
+            _ => unreachable!("classify mode and explicit masks checked above"),
         };
         let registry_save_path = out
-            .map(|p| std::path::Path::new(p).with_file_name(registry_file_name))
-            .unwrap_or_else(|| std::path::PathBuf::from(registry_file_name));
+            .map(|p| std::path::Path::new(p).with_file_name(&registry_file_name))
+            .unwrap_or_else(|| std::path::PathBuf::from(&registry_file_name));
+        // A label's registry is written once; overwriting it would silently
+        // swap the tables a later paired run loads.
+        if explicit.is_some() && registry_save_path.exists() {
+            panic!(
+                "{} already exists; remove it or pass it with --registry",
+                registry_save_path.display()
+            );
+        }
         let entries: Vec<RegistryEntry> = analyzed
             .iter()
             .map(|g| {
@@ -305,7 +381,7 @@ pub fn load_or_build_families(
                         .collect(),
                     static_jump_checked: true,
                     skeleton_mode: skeleton_mode.as_str().to_string(),
-                    classify_mode: classify_mode.as_str().to_string(),
+                    classify_mode: classify_tag.clone(),
                 }
             })
             .collect();

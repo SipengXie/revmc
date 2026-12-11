@@ -219,18 +219,26 @@ pub struct SkeletonArtifacts {
     pub library: PathBuf,
 }
 
+/// Family artifact paths. `tag` is `None` for the batch Auto / ForceAllVariant
+/// artifacts (key `skel_<hash>__<spec>__<opt>`, unchanged so existing caches
+/// stay valid), the variant-set label for explicit-mask builds, and `v<n>` for
+/// the online runtime's family versions (key `skel_<hash>__<tag>__<spec>__<opt>`).
+/// The symbol is `skel_<hash>` for every tag: each artifact is its own
+/// library looked up by handle, and an untagged symbol keeps an explicit-mask
+/// object byte-comparable with the Auto object of the same variance.
 pub fn skeleton_paths(
     cache_dir: &Path,
     skel_hash: u64,
     opt: OptimizationLevel,
+    tag: Option<&str>,
 ) -> SkeletonArtifacts {
-    let key = format!("skel_{skel_hash:016x}__{}__{}", spec_tag(), opt_tag(opt));
+    let symbol = format!("skel_{skel_hash:016x}");
+    let key = match tag {
+        None => format!("{symbol}__{}__{}", spec_tag(), opt_tag(opt)),
+        Some(t) => format!("{symbol}__{t}__{}__{}", spec_tag(), opt_tag(opt)),
+    };
     let stem = cache_dir.join(&key);
-    SkeletonArtifacts {
-        symbol: format!("skel_{skel_hash:016x}"),
-        object: stem.with_extension("o"),
-        library: stem.with_extension("so"),
-    }
+    SkeletonArtifacts { symbol, object: stem.with_extension("o"), library: stem.with_extension("so") }
 }
 
 pub fn compile_skeleton_group(
