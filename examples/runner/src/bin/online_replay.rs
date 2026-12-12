@@ -18,6 +18,27 @@
 //! table for the new layout and switches the artifact (lazy migration). An
 //! artifact version is unloaded once no member uses it.
 //!
+//! With `--compile-ms`, a unit is published when its compile would really be
+//! finished: measured compile times are played through a queue of
+//! `--compile-threads` workers over block time, and the artifact becomes
+//! usable at the first block boundary at or after its completion. Without the
+//! flag every artifact is usable at the next block boundary.
+//!
+//! `--split-blocks` makes the first blocks of the range a warm-up: they admit
+//! the bytecodes of their state snapshots, so family membership and the
+//! widening masks come from the same admission code path, but they do not
+//! execute and they compile nothing. At the end of the warm-up the units
+//! named by `--hot-set` are compiled (a family only in its final version, so
+//! members admitted under an earlier version migrate lazily on their next
+//! call), and the remaining blocks are measured from zero counters. A hot
+//! family takes new members in the measured phase for the price of a table
+//! build, or of a widening recompile. A bytecode first seen in the measured
+//! phase outside the hot families is a per-hash unit of its own, compiled or
+//! left on the interpreter for good per `--new-bytecode`.
+//!
+//! `--system per_hash` is the baseline through the same driver: no family is
+//! ever formed and every admitted bytecode is a per-hash unit.
+//!
 //! Every block also runs on the plain interpreter; every transaction result
 //! and the block's final state must match byte for byte, or the run aborts.
 
@@ -98,6 +119,64 @@ struct Args {
     /// (comma-separated, 0x-prefixed), to bisect a divergence.
     #[arg(long, value_delimiter = ',')]
     force_interpreter: Vec<B256>,
+    /// Warm start: the first N blocks of the range only admit bytecodes, then
+    /// the `--hot-set` units are compiled and the rest of the range is
+    /// measured. 0 = no warm-up, the whole range is measured.
+    #[arg(long, default_value_t = 0)]
+    split_blocks: u64,
+    /// Units to compile at the end of the warm-up: JSON
+    /// `{"families": ["<skeleton hash, 16 hex digits>"], "solos":
+    /// ["0x<code hash>"]}`. Required with `--split-blocks`.
+    #[arg(long)]
+    hot_set: Option<String>,
+    /// Measured phase, bytecode seen for the first time outside the hot
+    /// families: compile it per hash, or leave it on the interpreter.
+    #[arg(long, value_enum, default_value_t = NewBytecode::Compile)]
+    new_bytecode: NewBytecode,
+    /// skelot = skeleton families; per_hash = baseline, every bytecode is its
+    /// own unit.
+    #[arg(long, value_enum, default_value_t = System::Skelot)]
+    system: System,
+    /// Measured compile times that decide when an artifact becomes usable:
+    /// JSON `{"per_hash": {"0x<code hash>": <ms>}, "family":
+    /// {"<skeleton hash>": <ms>}}`. Without it an artifact is usable at the
+    /// next block boundary.
+    #[arg(long)]
+    compile_ms: Option<String>,
+    /// Frames per (block, code hash, route) of the measured phase, TSV.
+    #[arg(long)]
+    routes_out: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum NewBytecode {
+    Compile,
+    Interpreter,
+}
+
+impl NewBytecode {
+    fn as_str(self) -> &'static str {
+        match self {
+            NewBytecode::Compile => "compile",
+            NewBytecode::Interpreter => "interpreter",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum System {
+    Skelot,
+    #[value(name = "per_hash")]
+    PerHash,
+}
+
+impl System {
+    fn as_str(self) -> &'static str {
+        match self {
+            System::Skelot => "skelot",
+            System::PerHash => "per_hash",
+        }
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -105,6 +184,31 @@ struct SeedJson {
     source: String,
     offsets: Vec<usize>,
 }
+
+#[derive(serde::Deserialize)]
+struct HotSetJson {
+    #[serde(default)]
+    families: Vec<String>,
+    #[serde(default)]
+    solos: Vec<B256>,
+}
+
+/// The hot set as identities: skeleton hashes and code hashes.
+struct HotSet {
+    families: Vec<u64>,
+    solos: Vec<B256>,
+}
+
+#[derive(serde::Deserialize)]
+struct CompileMsJson {
+    #[serde(default)]
+    per_hash: HashMap<String, f64>,
+    #[serde(default)]
+    family: HashMap<String, f64>,
+}
+
+/// Base block time, the step of the modelled publication clock.
+const BLOCK_MS: f64 = 2000.0;
 
 // ── Artifacts and the compile pool ─────────────────────────────────────────
 
@@ -373,13 +477,43 @@ struct SeedStats {
 struct Runtime {
     mode: SkeletonMode,
     policy: OnlinePolicy,
+    system: System,
+    new_bytecode: NewBytecode,
     seeds: HashMap<String, SeedJson>,
     per_hash_dir: PathBuf,
     family_dir: PathBuf,
     families: HashMap<u64, FamilyState>,
     codes: HashMap<B256, CodeState>,
     pool: CompilePool,
+    start_block: u64,
     block: u64,
+    /// The range opens with a warm-up (`--split-blocks`).
+    warm_start: bool,
+    /// Warm-up phase: admit, do not execute, do not compile.
+    warming: bool,
+    /// Read by `submit_per_hash` and `submit_family`: when false the unit is
+    /// recorded as never usable and no job is enqueued. Set per admission
+    /// from the warm-up flag, `--new-bytecode` and hot-family membership.
+    allow_compiles: bool,
+    /// Per-hash compiles are separate: under `--new-bytecode interpreter` a
+    /// member of a hot family that the policy sends per-hash (a rejection or
+    /// a static-jump fallback) stays on the interpreter too, so the per-hash
+    /// baseline, which compiles nothing new in that regime, is not undercut.
+    allow_per_hash: bool,
+    /// Skeleton hashes of the hot set, empty without `--hot-set`.
+    hot_families: std::collections::HashSet<u64>,
+    /// Full bytecode of the codes admitted in the warm-up, so the hot set can
+    /// be compiled at the end of it. Dropped once the warm-up is over.
+    warm_bytes: HashMap<B256, Vec<u8>>,
+    /// `--compile-ms`: measured compile times keyed as in the input file.
+    compile_ms: Option<CompileMsJson>,
+    /// `--compile-ms`: when each modelled compile worker is next free, in ms
+    /// of block time from the first block of the range.
+    workers_free: Vec<f64>,
+    /// `--compile-ms`: first block a unit may be used in.
+    ready_block: HashMap<Unit, u64>,
+    /// `--routes-out`: frames per block, code hash and route.
+    routes: Option<BTreeMap<(u64, B256, &'static str), u64>>,
     events: Vec<Event>,
     compile_events: Vec<CompileEventOut>,
     frames: FrameCounts,
@@ -419,7 +553,52 @@ impl Runtime {
         self.events.push(e);
     }
 
+    /// State of a unit whose compile was just decided: pending when it was
+    /// enqueued, retired when the phase compiles nothing (never usable).
+    fn fresh_slot(&self) -> Slot {
+        if self.allow_compiles {
+            Slot::Pending
+        } else {
+            Slot::Retired
+        }
+    }
+
+    /// `--compile-ms`: play this compile through the modelled worker queue and
+    /// record the block it becomes usable in.
+    fn schedule(&mut self, unit: Unit) {
+        let Some(table) = &self.compile_ms else { return };
+        let (key, ms) = match unit {
+            Unit::PerHash(h) => {
+                let k = format!("{h:#x}");
+                (format!("per_hash:{k}"), table.per_hash.get(&k).copied())
+            }
+            Unit::Family(s, _) => {
+                let k = format!("{s:016x}");
+                (format!("family:{k}"), table.family.get(&k).copied())
+            }
+        };
+        let ms = ms.unwrap_or_else(|| panic!("--compile-ms has no entry for {key}"));
+        let block_start = (self.block - self.start_block) as f64 * BLOCK_MS;
+        let w = (0..self.workers_free.len())
+            .min_by(|&a, &b| self.workers_free[a].total_cmp(&self.workers_free[b]))
+            .expect("no modelled compile worker");
+        let finish = block_start.max(self.workers_free[w]) + ms;
+        self.workers_free[w] = finish;
+        let blocks = (((finish - block_start) / BLOCK_MS).ceil() as u64).max(1);
+        self.ready_block.insert(unit, self.block + blocks);
+    }
+
+    fn record_route(&mut self, hash: B256, route: &'static str) {
+        if let Some(routes) = &mut self.routes {
+            *routes.entry((self.block, hash, route)).or_default() += 1;
+        }
+    }
+
     fn submit_per_hash(&mut self, hash: B256, bytes: &[u8], detail: &str) {
+        if !self.allow_per_hash {
+            self.codes.get_mut(&hash).unwrap().per_hash = Some(Slot::Retired);
+            return;
+        }
         let a = per_hash_paths(&self.per_hash_dir, &hash, OPT);
         self.pool.submit(Job::PerHash {
             hash,
@@ -429,6 +608,7 @@ impl Runtime {
             lib: a.library,
         });
         self.codes.get_mut(&hash).unwrap().per_hash = Some(Slot::Pending);
+        self.schedule(Unit::PerHash(hash));
         let fam = self.codes[&hash].family;
         let idx = self.codes[&hash].member_index;
         self.event("per_hash_compile", |e| {
@@ -440,6 +620,9 @@ impl Runtime {
     }
 
     fn submit_family(&mut self, skel: u64, descriptor: &AdmissionDescriptor, at_member: usize) {
+        if !self.allow_compiles {
+            return;
+        }
         let fam = &self.families[&skel];
         let rep = fam.representative.expect("family without representative");
         let version = descriptor.family_version();
@@ -461,6 +644,7 @@ impl Runtime {
             obj: a.object,
             lib: a.library,
         });
+        self.schedule(Unit::Family(skel, version));
         let kind = if version == 0 { "family_compile" } else { "recompile" };
         let source = descriptor.source().as_str();
         self.event(kind, |e| {
@@ -512,6 +696,37 @@ impl Runtime {
         let view = bytecode_view(full, self.mode).to_vec();
         let skel_bytes = skeleton_bytes(full, self.mode);
         let skel = hash_bytes(&skel_bytes);
+        let hot_member = self.hot_families.contains(&skel);
+        // The warm-up compiles nothing, and in the measured phase
+        // `--new-bytecode interpreter` compiles nothing outside the hot
+        // families. `finish_warm_up` turns compiles back on for the hot set.
+        self.allow_compiles =
+            !self.warming && (self.new_bytecode == NewBytecode::Compile || hot_member);
+        self.allow_per_hash = !self.warming && self.new_bytecode == NewBytecode::Compile;
+        if self.warming {
+            self.warm_bytes.insert(hash, full.to_vec());
+        }
+        // Outside the hot families a measured-phase bytecode is its own
+        // per-hash unit: the family it would join has no artifact, so joining
+        // one would leave it on the interpreter whatever `--new-bytecode`
+        // says.
+        let per_hash_only =
+            self.system == System::PerHash || (self.warm_start && !self.warming && !hot_member);
+        if per_hash_only {
+            self.codes.insert(hash, CodeState {
+                view,
+                family: skel,
+                member_index: None,
+                per_hash: None,
+                required_version: None,
+                serving_version: None,
+                table: None,
+            });
+            let detail =
+                if self.system == System::PerHash { "per_hash_system" } else { "outside_hot_set" };
+            self.submit_per_hash(hash, full, detail);
+            return;
+        }
         let new_family = !self.families.contains_key(&skel);
         if new_family {
             let g1 = self.mode == SkeletonMode::Emse && tail_can_fall_through(&skel_bytes);
@@ -569,10 +784,11 @@ impl Runtime {
             }
             MemberOutcome::FamilyCompile { descriptor, table } => {
                 let version = descriptor.family_version();
+                let slot = self.fresh_slot();
                 let fam = self.families.get_mut(&skel).unwrap();
                 fam.versions.push(VersionState {
                     descriptor: descriptor.clone(),
-                    artifact: VersionArtifact::Compiled(Slot::Pending),
+                    artifact: VersionArtifact::Compiled(slot),
                     users: 0,
                 });
                 // A family formed at its second member serves the founder too.
@@ -604,9 +820,10 @@ impl Runtime {
             }
             MemberOutcome::Recompile { descriptor, promoted: _, table } => {
                 let version = descriptor.family_version();
+                let slot = self.fresh_slot();
                 self.families.get_mut(&skel).unwrap().versions.push(VersionState {
                     descriptor: descriptor.clone(),
-                    artifact: VersionArtifact::Compiled(Slot::Pending),
+                    artifact: VersionArtifact::Compiled(slot),
                     users: 0,
                 });
                 self.submit_family(skel, &descriptor, member_index);
@@ -645,14 +862,45 @@ impl Runtime {
         });
     }
 
-    fn version_artifact(&self, fam: &FamilyState, v: u32) -> Option<Rc<Loaded>> {
-        match &fam.versions[v as usize].artifact {
-            VersionArtifact::Compiled(Slot::Ready(a)) => Some(Rc::clone(a)),
+    /// `--compile-ms` only: an artifact is loaded at a block boundary but is
+    /// not usable before its modelled compile would have finished.
+    fn published(&self, unit: Unit) -> bool {
+        self.ready_block.get(&unit).is_none_or(|&b| b <= self.block)
+    }
+
+    fn per_hash_artifact(&self, hash: B256) -> Option<Rc<Loaded>> {
+        match &self.codes[&hash].per_hash {
+            Some(Slot::Ready(a)) if self.published(Unit::PerHash(hash)) => Some(Rc::clone(a)),
+            _ => None,
+        }
+    }
+
+    /// The unit will become usable later: still compiling, or compiled and
+    /// waiting for its modelled completion. A retired unit never will.
+    fn per_hash_waiting(&self, hash: B256) -> bool {
+        match &self.codes[&hash].per_hash {
+            Some(Slot::Pending) => true,
+            Some(Slot::Ready(_)) => !self.published(Unit::PerHash(hash)),
+            Some(Slot::Retired) | None => false,
+        }
+    }
+
+    fn version_artifact(&self, skel: u64, v: u32) -> Option<Rc<Loaded>> {
+        match &self.families[&skel].versions[v as usize].artifact {
+            VersionArtifact::Compiled(Slot::Ready(a)) if self.published(Unit::Family(skel, v)) => {
+                Some(Rc::clone(a))
+            }
             VersionArtifact::Compiled(_) => None,
-            VersionArtifact::OnFounder(f) => match &self.codes[f].per_hash {
-                Some(Slot::Ready(a)) => Some(Rc::clone(a)),
-                _ => None,
-            },
+            VersionArtifact::OnFounder(f) => self.per_hash_artifact(*f),
+        }
+    }
+
+    fn version_waiting(&self, skel: u64, v: u32) -> bool {
+        match &self.families[&skel].versions[v as usize].artifact {
+            VersionArtifact::Compiled(Slot::Pending) => true,
+            VersionArtifact::Compiled(Slot::Ready(_)) => !self.published(Unit::Family(skel, v)),
+            VersionArtifact::Compiled(Slot::Retired) => false,
+            VersionArtifact::OnFounder(f) => self.per_hash_waiting(*f),
         }
     }
 
@@ -661,47 +909,62 @@ impl Runtime {
     fn resolve(&mut self, hash: B256) -> Route {
         if self.force_interpreter.contains(&hash) {
             self.frames.interpreter_not_compiled += 1;
+            self.record_route(hash, "interpreter");
             return Route::Interpreter;
         }
         let Some(code) = self.codes.get(&hash) else {
             self.frames.interpreter_not_compiled += 1;
+            self.record_route(hash, "interpreter");
             return Route::Interpreter;
         };
         // The newest family version the member could run on, if it is still
         // compiling: that is what the member waits for.
         let mut pending_family: Option<u32> = None;
         if let Some(req) = code.required_version {
-            let fam = &self.families[&code.family];
-            let newest_ready = (req..fam.versions.len() as u32)
-                .rev()
-                .find_map(|v| self.version_artifact(fam, v).map(|a| (v, a)));
+            let skel = code.family;
+            let versions = self.families[&skel].versions.len() as u32;
+            let newest_ready =
+                (req..versions).rev().find_map(|v| self.version_artifact(skel, v).map(|a| (v, a)));
             if let Some((v, artifact)) = newest_ready {
-                let on_founder =
-                    matches!(fam.versions[v as usize].artifact, VersionArtifact::OnFounder(_));
+                let on_founder = matches!(
+                    self.families[&skel].versions[v as usize].artifact,
+                    VersionArtifact::OnFounder(_)
+                );
                 let table = self.switch_to(hash, v);
                 if on_founder {
                     self.frames.family_on_founder_native += 1;
+                    self.record_route(hash, "family_on_founder_native");
                 } else {
                     self.frames.family_native += 1;
+                    self.record_route(hash, "family_native");
                 }
                 return Route::Native { artifact, table };
             }
-            pending_family = Some(fam.versions.len() as u32 - 1);
+            if (req..versions).any(|v| self.version_waiting(skel, v)) {
+                pending_family = Some(versions - 1);
+            }
         }
-        let code = &self.codes[&hash];
-        if let Some(Slot::Ready(a)) = &code.per_hash {
+        if let Some(a) = self.per_hash_artifact(hash) {
             self.frames.per_hash_native += 1;
-            return Route::Native { artifact: Rc::clone(a), table: None };
+            self.record_route(hash, "per_hash_native");
+            return Route::Native { artifact: a, table: None };
         }
+        self.record_route(hash, "interpreter");
         let waiting_for = match pending_family {
             Some(v) => {
                 self.frames.interpreter_while_family_compiling += 1;
                 self.tx_hit_family_compiling = true;
                 format!("family v{v}")
             }
-            None => {
+            None if self.per_hash_waiting(hash) => {
                 self.frames.interpreter_while_per_hash_compiling += 1;
                 "per_hash".to_string()
+            }
+            // No unit of this code will ever be usable: it was admitted in a
+            // phase that compiles nothing.
+            None => {
+                self.frames.interpreter_not_compiled += 1;
+                return Route::Interpreter;
             }
         };
         *self.compiling_frames.entry((hash, waiting_for)).or_default() += 1;
@@ -799,11 +1062,21 @@ impl Runtime {
             }
         }
         let mut retired = Vec::new();
+        let ready_block = &self.ready_block;
+        let block = self.block;
         for (skel, fam) in self.families.iter_mut() {
-            let newest_ready = fam
-                .versions
-                .iter()
-                .rposition(|vs| !matches!(vs.artifact, VersionArtifact::Compiled(Slot::Pending)));
+            // A version still to come keeps the older ones loaded: under
+            // `--compile-ms` that includes a compiled version whose modelled
+            // completion has not been reached.
+            let waiting = |v: usize, vs: &VersionState| match &vs.artifact {
+                VersionArtifact::Compiled(Slot::Pending) => true,
+                VersionArtifact::Compiled(Slot::Ready(_)) => ready_block
+                    .get(&Unit::Family(*skel, v as u32))
+                    .is_some_and(|&b| b > block),
+                _ => false,
+            };
+            let newest_ready =
+                (0..fam.versions.len()).rev().find(|&v| !waiting(v, &fam.versions[v]));
             let Some(newest) = newest_ready else { continue };
             for (v, vs) in fam.versions.iter_mut().enumerate().take(newest) {
                 if vs.users == 0 {
@@ -821,6 +1094,74 @@ impl Runtime {
                 e.family_version = Some(v);
             });
         }
+    }
+
+    /// End of the warm-up, before the first measured block: compile the hot
+    /// set, load it, and start the measured phase from zero. A hot family is
+    /// compiled only in its final version, the one its later members were
+    /// admitted under; an earlier member migrates to it on its next call.
+    /// Returns the number of units compiled.
+    fn finish_warm_up(&mut self, hot: &HotSet) -> usize {
+        assert!(self.warming, "the warm-up is already over");
+        self.warming = false;
+        self.allow_compiles = true;
+        self.allow_per_hash = true;
+        // The hot set is precompiled before the measured phase, so it carries
+        // no publication delay: the modelled clock starts without it.
+        let modelled = self.compile_ms.take();
+        let mut units = 0usize;
+        let mut per_hash_done: std::collections::HashSet<B256> = std::collections::HashSet::new();
+        for &skel in &hot.families {
+            let fam = self.families.get(&skel).unwrap_or_else(|| {
+                panic!("hot-set family {skel:016x} was not seen in the warm-up blocks")
+            });
+            assert!(
+                !fam.versions.is_empty(),
+                "hot-set family {skel:016x} formed no version in the warm-up blocks"
+            );
+            let v = fam.versions.len() - 1;
+            let members = fam.admission.as_ref().map_or(0, |a| a.members());
+            match fam.versions[v].artifact {
+                VersionArtifact::OnFounder(founder) => {
+                    if per_hash_done.insert(founder) {
+                        let bytes = self.warm_bytes[&founder].clone();
+                        self.submit_per_hash(founder, &bytes, "hot_set");
+                        units += 1;
+                    }
+                }
+                VersionArtifact::Compiled(_) => {
+                    let descriptor = fam.versions[v].descriptor.clone();
+                    self.families.get_mut(&skel).unwrap().versions[v].artifact =
+                        VersionArtifact::Compiled(Slot::Pending);
+                    self.submit_family(skel, &descriptor, members);
+                    units += 1;
+                }
+            }
+        }
+        for &hash in &hot.solos {
+            assert!(
+                self.codes.contains_key(&hash),
+                "hot-set code {hash:#x} was not seen in the warm-up blocks"
+            );
+            if !per_hash_done.insert(hash) {
+                continue;
+            }
+            let bytes = self.warm_bytes[&hash].clone();
+            self.submit_per_hash(hash, &bytes, "hot_set");
+            units += 1;
+        }
+        self.end_block();
+        self.compile_ms = modelled;
+        self.warm_bytes = HashMap::new();
+        self.events.clear();
+        self.compile_events.clear();
+        self.frames = FrameCounts::default();
+        self.compiling_frames.clear();
+        self.tx_hit_compiling = false;
+        self.tx_hit_family_compiling = false;
+        self.txs_with_interpreter_while_compiling = 0;
+        self.txs_with_interpreter_while_family_compiling = 0;
+        units
     }
 }
 
@@ -1097,8 +1438,20 @@ fn run_block(
     (results, state)
 }
 
+/// Warm-start counters, present only in a `--split-blocks` run.
+#[derive(Serialize)]
+struct WarmStart {
+    warm_up_blocks: u64,
+    warm_up_bytecodes: usize,
+    hot_families: usize,
+    hot_solos: usize,
+    precompiled_units: usize,
+}
+
 #[derive(Default, Serialize)]
 struct Totals {
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    warm_start: Option<WarmStart>,
     blocks_executed: u64,
     blocks_missing: u64,
     txs_compared: u64,
@@ -1122,6 +1475,11 @@ struct Output {
     seed: Option<String>,
     compile_threads: usize,
     cache_dir: String,
+    split_blocks: u64,
+    hot_set: Option<String>,
+    new_bytecode: &'static str,
+    system: &'static str,
+    compile_ms: Option<String>,
     publish_rule: &'static str,
     totals: Totals,
     seeds: SeedStats,
@@ -1141,6 +1499,46 @@ fn main() {
         (Some(_), other) => panic!("--seed is only used by descriptor_real, not {}", other.as_str()),
         (None, _) => HashMap::new(),
     };
+    let hot: Option<HotSet> = match (&args.hot_set, args.split_blocks) {
+        (Some(p), n) if n > 0 => {
+            let j: HotSetJson = serde_json::from_slice(
+                &std::fs::read(p).unwrap_or_else(|e| panic!("read hot set {p}: {e}")),
+            )
+            .unwrap_or_else(|e| panic!("parse hot set {p}: {e}"));
+            let mut families: Vec<u64> = j
+                .families
+                .iter()
+                .map(|s| {
+                    u64::from_str_radix(s, 16)
+                        .unwrap_or_else(|e| panic!("hot set family '{s}': {e}"))
+                })
+                .collect();
+            families.sort_unstable();
+            let mut solos = j.solos;
+            solos.sort_unstable();
+            assert!(
+                args.system != System::PerHash || families.is_empty(),
+                "--system per_hash needs a hot set without families, got {} of them",
+                families.len()
+            );
+            Some(HotSet { families, solos })
+        }
+        (None, n) if n > 0 => panic!("--split-blocks needs --hot-set"),
+        (Some(_), _) => panic!("--hot-set is only used with --split-blocks"),
+        (None, _) => None,
+    };
+    assert!(
+        args.split_blocks < args.block_count,
+        "--split-blocks {} leaves no measured block in a range of {}",
+        args.split_blocks,
+        args.block_count
+    );
+    let compile_ms: Option<CompileMsJson> = args.compile_ms.as_ref().map(|p| {
+        serde_json::from_slice(
+            &std::fs::read(p).unwrap_or_else(|e| panic!("read compile times {p}: {e}")),
+        )
+        .unwrap_or_else(|e| panic!("parse compile times {p}: {e}"))
+    });
     let cache_dir = PathBuf::from(&args.cache_dir);
     let per_hash_dir = cache_dir.join("per_hash");
     let family_dir = cache_dir.join(format!(
@@ -1154,13 +1552,28 @@ fn main() {
     let mut rt = Runtime {
         mode: args.skeleton_mode,
         policy: args.policy,
+        system: args.system,
+        new_bytecode: args.new_bytecode,
         seeds,
         per_hash_dir,
         family_dir,
         families: HashMap::new(),
         codes: HashMap::new(),
         pool: CompilePool::new(args.compile_threads),
+        start_block: args.start_block,
         block: args.start_block,
+        warm_start: args.split_blocks > 0,
+        warming: args.split_blocks > 0,
+        allow_compiles: args.split_blocks == 0,
+        allow_per_hash: args.split_blocks == 0,
+        hot_families: hot.as_ref().map_or_else(Default::default, |h| {
+            h.families.iter().copied().collect()
+        }),
+        warm_bytes: HashMap::new(),
+        compile_ms,
+        workers_free: vec![0.0; args.compile_threads],
+        ready_block: HashMap::new(),
+        routes: args.routes_out.as_ref().map(|_| BTreeMap::new()),
         events: Vec::new(),
         compile_events: Vec::new(),
         frames: FrameCounts::default(),
@@ -1181,8 +1594,16 @@ fn main() {
     let mut skipped_codes: std::collections::HashSet<B256> = std::collections::HashSet::new();
     let bench_dir = Path::new(&args.bench_dir);
 
+    let first_measured = args.start_block + args.split_blocks;
+    let mut warm_up_blocks = 0u64;
+    let mut warm_up_bytecodes = 0usize;
+    let mut precompiled_units = 0usize;
+
     for bn in args.start_block..args.start_block + args.block_count {
         rt.block = bn;
+        if rt.warming && bn == first_measured {
+            precompiled_units = rt.finish_warm_up(hot.as_ref().unwrap());
+        }
         let state_path = bench_dir.join(format!("states/{bn}.bin"));
         if !state_path.exists() {
             // arrival_replay skips absent snapshots the same way.
@@ -1208,6 +1629,11 @@ fn main() {
         new_codes.sort_by_key(|(h, _)| *h);
         for (hash, raw) in &new_codes {
             rt.admit(*hash, raw);
+        }
+        if rt.warming {
+            warm_up_blocks += 1;
+            warm_up_bytecodes += new_codes.len();
+            continue;
         }
         totals.bytecodes_admitted += new_codes.len();
 
@@ -1279,9 +1705,25 @@ fn main() {
     for e in &rt.events {
         *totals.events.entry(e.kind.to_string()).or_default() += 1;
     }
-    let Runtime { events, compile_events, frames, seed_stats, pool, .. } = rt;
+    if let Some(h) = &hot {
+        totals.warm_start = Some(WarmStart {
+            warm_up_blocks,
+            warm_up_bytecodes,
+            hot_families: h.families.len(),
+            hot_solos: h.solos.len(),
+            precompiled_units,
+        });
+    }
+    let Runtime { events, compile_events, frames, seed_stats, pool, routes, .. } = rt;
     pool.shutdown();
     totals.frames = frames;
+    if let Some(path) = &args.routes_out {
+        let mut tsv = String::from("block\tcode_hash\troute\tframes\n");
+        for ((block, hash, route), frames) in routes.expect("--routes-out without a route map") {
+            tsv.push_str(&format!("{block}\t{hash:#x}\t{route}\t{frames}\n"));
+        }
+        std::fs::write(path, tsv).unwrap_or_else(|e| panic!("write --routes-out {path}: {e}"));
+    }
     let out = Output {
         bench_dir: args.bench_dir.clone(),
         start_block: args.start_block,
@@ -1291,7 +1733,12 @@ fn main() {
         seed: args.seed.clone(),
         compile_threads: args.compile_threads,
         cache_dir: args.cache_dir.clone(),
-        publish_rule: "block_boundary",
+        split_blocks: args.split_blocks,
+        hot_set: args.hot_set.clone(),
+        new_bytecode: args.new_bytecode.as_str(),
+        system: args.system.as_str(),
+        compile_ms: args.compile_ms.clone(),
+        publish_rule: if args.compile_ms.is_some() { "completion_time" } else { "block_boundary" },
         totals,
         seeds: seed_stats,
         compile_events,
