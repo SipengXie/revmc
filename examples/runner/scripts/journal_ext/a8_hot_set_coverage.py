@@ -93,6 +93,9 @@ def main():
                     help="blocks used to choose the hot set; the rest are the evaluation half")
     ap.add_argument("--target", type=float, default=0.75,
                     help="execution-time coverage the hot set reaches over the selection blocks")
+    ap.add_argument("--hot-set-dir",
+                    help="write the hot sets online_replay --hot-set reads: skelot.json, "
+                         "per_hash_same_target.json, per_hash_same_units.json, per_hash_same_seconds.json")
     a = ap.parse_args()
     D, R = Path(a.data), Path(a.results)
     HALF, TARGET = a.split, a.target
@@ -335,6 +338,21 @@ def main():
         "compile_cores_busy_E": {k: v["seconds"] / (HALF * BLOCK_MS / 1e3) for k, v in work.items()},
     }
     json.dump(out, open(a.out, "w"), indent=1)
+
+    if a.hot_set_dir:
+        hd = Path(a.hot_set_dir)
+        hd.mkdir(parents=True, exist_ok=True)
+        def dump(name, families, solos):
+            json.dump({"split_blocks": HALF, "target": TARGET,
+                       "families": sorted(families),
+                       "solos": sorted(f"{h}" for h in solos)},
+                      open(hd / f"{name}.json", "w"), indent=1)
+        dump("skelot", [u[1] for u in hot_sk if u[0] == "fam"],
+             [u[1] for u in hot_sk if u[0] == "solo"])
+        dump("per_hash_same_target", [], hot_ph)
+        dump("per_hash_same_units", [], ph_by_units)
+        dump("per_hash_same_seconds", [], ph_by_secs)
+        print(f"hot sets written to {hd}")
 
     print(f"new code hashes executed in E: {len(new_exec)} (appearing: {len(new_all)}); "
           f"in hot SkelOT families: {len(hotnew)} = table only {kinds['table']}, "
