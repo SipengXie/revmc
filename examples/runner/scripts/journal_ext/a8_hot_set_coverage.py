@@ -54,11 +54,11 @@ units and per-hash 67 units at 75% (numbers ledger section 8).
 import argparse, collections, hashlib, json, math, sys
 from pathlib import Path
 
-B0, HALF, NBLK, WIN = 38004930, 5000, 10000, 1000
-S, END = B0 + HALF, B0 + NBLK
-TARGET = 0.75
+B0, NBLK, WIN = 38004930, 10000, 1000
+END = B0 + NBLK
 BLOCK_MS = 2000.0
 HORIZONS = (6, 24)
+POOL = "036b808f28ee440b"  # UniswapV3Pool, the dominant hot family on Base
 
 
 def sha256(path):
@@ -89,8 +89,15 @@ def main():
     ap.add_argument("--data", required=True)
     ap.add_argument("--results", required=True)
     ap.add_argument("--out", required=True)
+    ap.add_argument("--split", type=int, default=5000,
+                    help="blocks used to choose the hot set; the rest are the evaluation half")
+    ap.add_argument("--target", type=float, default=0.75,
+                    help="execution-time coverage the hot set reaches over the selection blocks")
     a = ap.parse_args()
     D, R = Path(a.data), Path(a.results)
+    HALF, TARGET = a.split, a.target
+    S = B0 + HALF
+    assert 0 < HALF < NBLK and 0 < TARGET <= 1
 
     # Weights.
     tT = collections.defaultdict(float)
@@ -116,7 +123,7 @@ def main():
     unit_full = collections.defaultdict(float)
     for h, v in tall.items():
         unit_full[fmap[h]] += v
-    n_sk, n_ph = len(hot_prefix(unit_full, TARGET)), len(hot_prefix(dict(tall), TARGET))
+    n_sk, n_ph = len(hot_prefix(unit_full, 0.75)), len(hot_prefix(dict(tall), 0.75))
     print(f"anchor: RQ4 at 75% over the full window: SkelOT {n_sk} units, per-hash {n_ph}")
     if (n_sk, n_ph) != (35, 67):
         sys.exit("ANCHOR MISMATCH")
@@ -166,7 +173,7 @@ def main():
         k = known[f["skel_hash"]]
         if k and unit_of[k[0]] in hot_sk:
             hot_fams.add(f["skel_hash"])
-    print(f"hot sets over T at 75%: per-hash {len(hot_ph)} code hashes; SkelOT {len(hot_sk)} units "
+    print(f"hot sets over the first {HALF} blocks at {100*TARGET:g}%: per-hash {len(hot_ph)} code hashes; SkelOT {len(hot_sk)} units "
           f"({sum(1 for u in hot_sk if u[0] == 'fam')} family units), {len(hot_fams)} hot families")
 
     # New members of hot families: native-from block under widening.
@@ -252,7 +259,7 @@ def main():
         ph_by_secs.add(h)
     equal_budget = {
         "skelot_units": len(hot_sk), "skelot_offline_seconds": sk_budget_s,
-        "per_hash_offline_seconds_at_75": sum(ms_ph[h] for h in hot_ph) / 1e3,
+        "per_hash_offline_seconds_at_target": sum(ms_ph[h] for h in hot_ph) / 1e3,
         "per_hash_same_units": {m: coverage("per_hash", m, ph_by_units)["E"] for m in ("A", "B")},
         "per_hash_same_seconds": {"units": len(ph_by_secs),
                                   **{m: coverage("per_hash", m, ph_by_secs)["E"] for m in ("A", "B")}},
@@ -263,6 +270,8 @@ def main():
     new_exec = [h for h in tE if arrival[h] >= S]
     hotnew = [h for h in new_exec if h in native_from_sk]
     kinds = collections.Counter(member_kind[h] for h in hotnew)
+    no_pool = [h for h in hotnew if fam_of.get(h) != POOL]
+    kinds_no_pool = collections.Counter(member_kind[h] for h in no_pool)
     t_hotnew = sum(sum(tE[h].values()) for h in hotnew)
     gainB = sum(native_time(h, native_from_sk[h]) for h in hotnew)
     gainA = lossA = 0.0
@@ -297,7 +306,7 @@ def main():
         "inputs_sha256": {p: sha256(D / p) for p in ("exclusive_per_block_base10k.tsv",
                                                    "compile_bench_emse_base_sorted.json.units.jsonl")}
         | {p: sha256(R / p) for p in ("arrival_replay_base10k.json", "member_outcomes_base10k.json")},
-        "split_block": S, "target": TARGET,
+        "split_blocks": HALF, "split_block": S, "target": TARGET,
         "anchor_rq4_full": {"skelot": n_sk, "per_hash": n_ph},
         "hot_set": {"per_hash_code_hashes": len(hot_ph), "skelot_units": len(hot_sk),
                     "skelot_family_units": sum(1 for u in hot_sk if u[0] == "fam"),
@@ -307,6 +316,15 @@ def main():
                                 "triggers_widening": kinds["widening"], "waits_for_widening": kinds["waits"],
                                 "without_per_hash_time": no_ph},
         "widening_compiles_in_E": len(widen_events),
+        "without_pool_family": {
+            "new_in_hot_families": len(no_pool), "table_only": kinds_no_pool["table"],
+            "triggers_widening": kinds_no_pool["widening"],
+            "avoided_per_hash_seconds": sum(ms_ph[h] for h in no_pool
+                                            if h in ms_ph and member_kind[h] == "table") / 1e3,
+            "time_share_of_E": sum(sum(tE[h].values()) for h in no_pool) / totE,
+        },
+        "avoided_per_hash_seconds": sum(ms_ph[h] for h in hotnew
+                                        if h in ms_ph and member_kind[h] == "table") / 1e3,
         "time_share_of_E": {"new_in_hot_families": t_hotnew / totE,
                             "skelot_native_on_them_mode_B": gainB / totE,
                             "skelot_gain_over_per_hash_mode_A": gainA / totE,
@@ -322,6 +340,10 @@ def main():
           f"in hot SkelOT families: {len(hotnew)} = table only {kinds['table']}, "
           f"trigger widening {kinds['widening']}, wait for a widening {kinds['waits']}")
     print(f"widening compiles in E: {len(widen_events)}")
+    print(f"without the {POOL} family: {len(no_pool)} new hot-family members, table only "
+          f"{kinds_no_pool['table']}, triggers widening {kinds_no_pool['widening']}, "
+          f"{sum(ms_ph[h] for h in no_pool if h in ms_ph and member_kind[h] == 'table') / 1e3:.0f} s of "
+          f"per-hash compiling avoided")
     print(f"time share of E: new hot-family members {100*t_hotnew/totE:.2f}%; SkelOT native on them (mode B) "
           f"{100*gainB/totE:.2f}%; mode A gain {100*gainA/totE:.3f}%, loss {100*lossA/totE:.3f}%; "
           + ", ".join(f"first {k} blocks {100*v:.3f}%" for k, v in horizon.items()))
@@ -333,7 +355,7 @@ def main():
           + ", ".join(f"{k} {v['seconds'] / (HALF * BLOCK_MS / 1e3):.2f}" for k, v in work.items()))
     eb = equal_budget
     print(f"equal offline budget: SkelOT {eb['skelot_units']} units, {eb['skelot_offline_seconds']:.0f} s "
-          f"(per-hash at 75%: {eb['per_hash_offline_seconds_at_75']:.0f} s); per-hash with the same units covers "
+          f"(per-hash at the same target: {eb['per_hash_offline_seconds_at_target']:.0f} s); per-hash with the same units covers "
           f"A {100*eb['per_hash_same_units']['A']:.2f}% B {100*eb['per_hash_same_units']['B']:.2f}%; "
           f"with the same seconds ({eb['per_hash_same_seconds']['units']} units) A "
           f"{100*eb['per_hash_same_seconds']['A']:.2f}% B {100*eb['per_hash_same_seconds']['B']:.2f}%")
