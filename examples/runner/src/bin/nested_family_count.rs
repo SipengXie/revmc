@@ -158,7 +158,7 @@ impl Handler for NestedCounter {
 }
 
 fn replay_block(bench_dir: &Path, block: u64, family_of: &Arc<HashMap<B256, u64>>) -> Counts {
-    let Ok(loader) = BinLoader::new(bench_dir, block) else { return Counts::default() };
+    let loader = BinLoader::new(bench_dir, block).unwrap_or_else(|e| panic!("block {block}: {e}"));
     let mut evm = make_evm(&loader);
     let mut handler = NestedCounter::new(family_of.clone());
 

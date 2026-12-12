@@ -23,7 +23,7 @@ fn main() {
         .collect();
     let mut found: HashMap<B256, String> = HashMap::new();
     for bn in start..start + count {
-        let Ok(loader) = BinLoader::new(Path::new(bench_dir), bn) else { continue };
+        let loader = BinLoader::new(Path::new(bench_dir), bn).unwrap_or_else(|e| panic!("block {bn}: {e}"));
         for (addr, acc) in &loader.snapshot.accounts {
             if let Some(info) = &acc.info {
                 if wanted.contains(&info.code_hash) && !found.contains_key(&info.code_hash) {

@@ -116,9 +116,9 @@ struct Cli {
     #[arg(long)]
     per_block_out: Option<String>,
     /// Write every round-0 transaction outcome as TSV
-    /// (mode \t block \t position among the block's executed transactions
-    /// \t success 0/1 \t gas used), so single-arm runs can be compared
-    /// transaction by transaction.
+    /// (mode \t block \t position in the block \t tx type \t success 0/1
+    /// \t gas used), deposits included, so single-arm runs can be compared
+    /// with each other and with mainnet receipts transaction by transaction.
     #[arg(long)]
     outcomes_out: Option<String>,
     /// Variant-set file (`skelot-variant-sets/1`). With `--variant-label`,
@@ -187,14 +187,12 @@ fn execute_block_timed(
             OpCtx::<EmptyDB>::op().with_cfg(cfg).with_block(loader.block_env()).with_db(loader.build_cache_db()).with_tx(dummy_tx);
         op_revm::OpEvm::new(ctx, ())
     };
+    // Deposits ran in BinLoader, untimed; record their outcomes in place.
     let mut results = Vec::with_capacity(loader.tx_count());
+    results.extend_from_slice(loader.deposit_outcomes());
     // Exec wall: tx loop only — loader IO and CacheDB construction excluded.
     let exec_t0 = Instant::now();
-    for tx_bin in loader.raw_txs() {
-        if tx_bin.tx_type == 0x7e {
-            results.push((true, 0));
-            continue;
-        }
+    for tx_bin in &loader.raw_txs()[loader.deposit_count()..] {
         evm.0.ctx.tx = build_op_tx(tx_bin);
         results.push(run_tx(&mut evm));
     }
@@ -485,20 +483,29 @@ fn main() {
     #[derive(Default)]
     struct ArmStats {
         exec_wall_s: f64,
+        /// Totals over the measured (non-deposit) transactions.
         tx_count: u64,
         success_count: u64,
         total_gas: u64,
-        /// (block, position, success, gas), kept only for --outcomes-out.
-        outcomes: Vec<(u64, u32, bool, u64)>,
+        /// (block, position, tx type, success, gas) of every transaction,
+        /// deposits included, kept only for --outcomes-out.
+        outcomes: Vec<(u64, u32, u8, bool, u64)>,
     }
     impl ArmStats {
-        fn absorb_round0(&mut self, block: u64, results: &[(bool, u64)], keep: bool) {
-            self.tx_count += results.len() as u64;
-            self.success_count += results.iter().filter(|(ok, _)| *ok).count() as u64;
-            self.total_gas += results.iter().map(|(_, g)| *g).sum::<u64>();
+        fn absorb_round0(&mut self, loader: &BinLoader, results: &[(bool, u64)], keep: bool) {
+            let measured = &results[loader.deposit_count()..];
+            self.tx_count += measured.len() as u64;
+            self.success_count += measured.iter().filter(|(ok, _)| *ok).count() as u64;
+            self.total_gas += measured.iter().map(|(_, g)| *g).sum::<u64>();
             if keep {
-                self.outcomes
-                    .extend(results.iter().enumerate().map(|(i, &(ok, g))| (block, i as u32, ok, g)));
+                let block = loader.block_number();
+                self.outcomes.extend(
+                    results
+                        .iter()
+                        .zip(loader.raw_txs())
+                        .enumerate()
+                        .map(|(i, (&(ok, g), tx))| (block, i as u32, tx.tx_type, ok, g)),
+                );
             }
         }
     }
@@ -588,7 +595,7 @@ fn main() {
                     });
                 ph_arm.exec_wall_s += exec_dur.as_secs_f64();
                 if round_idx == 0 {
-                    ph_arm.absorb_round0(block, &results, keep_outcomes);
+                    ph_arm.absorb_round0(&loader, &results, keep_outcomes);
                 }
                 for (hash, dur) in &handler.timings {
                     per_hash_samples.entry(*hash).or_default().push((
@@ -645,7 +652,7 @@ fn main() {
                     });
                 sk_arm.exec_wall_s += exec_dur.as_secs_f64();
                 if round_idx == 0 {
-                    sk_arm.absorb_round0(block, &results, keep_outcomes);
+                    sk_arm.absorb_round0(&loader, &results, keep_outcomes);
                 }
                 for (hash, dur) in &handler.timings {
                     skeleton_samples.entry(*hash).or_default().push((
@@ -696,7 +703,7 @@ fn main() {
                     });
                 int_arm.exec_wall_s += exec_dur.as_secs_f64();
                 if round_idx == 0 {
-                    int_arm.absorb_round0(block, &results, keep_outcomes);
+                    int_arm.absorb_round0(&loader, &results, keep_outcomes);
                 }
                 for (hash, dur) in &handler.timings {
                     interpreter_samples.entry(*hash).or_default().push((
@@ -946,8 +953,8 @@ fn main() {
         );
         let mut rows = 0usize;
         for (label, arm) in [("per_hash", &ph_arm), ("skelot", &sk_arm), ("interpreter", &int_arm)] {
-            for (block, i, ok, gas) in &arm.outcomes {
-                writeln!(f, "{label}\t{block}\t{i}\t{}\t{gas}", u8::from(*ok)).expect("write outcome row");
+            for (block, i, tx_type, ok, gas) in &arm.outcomes {
+                writeln!(f, "{label}\t{block}\t{i}\t{tx_type}\t{}\t{gas}", u8::from(*ok)).expect("write outcome row");
                 rows += 1;
             }
         }

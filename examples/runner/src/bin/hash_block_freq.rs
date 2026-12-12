@@ -17,7 +17,7 @@ fn main() {
         .filter(|l| !l.trim().is_empty()).map(|l| l.trim().parse().unwrap()).collect();
     let mut freq: HashMap<B256, u32> = HashMap::new();
     for bn in start..start + count {
-        let Ok(l) = BinLoader::new(Path::new(dir), bn) else { continue };
+        let l = BinLoader::new(Path::new(dir), bn).unwrap_or_else(|e| panic!("block {bn}: {e}"));
         for h in l.snapshot.codes.keys() {
             if wanted.contains(h) { *freq.entry(*h).or_default() += 1; }
         }

@@ -52,9 +52,6 @@ struct Args {
     warmup: usize,
     #[arg(long, default_value_t = 64)]
     max_slots: usize,
-    /// Match bench scripts: skip deposit txs (0x7e) when building pre-tx snapshot.
-    #[arg(long, action = clap::ArgAction::Set, default_value_t = true)]
-    skip_deposits: bool,
 }
 
 #[derive(Clone)]
@@ -142,7 +139,6 @@ fn run_once_jit(
 fn run_target_with_prefix_native(
     loader: &BinLoader,
     tx_index: usize,
-    skip_deposits: bool,
 ) -> Duration {
     let chain_id = Some(loader.chain_id());
     let cfg = build_op_cfg(chain_id);
@@ -158,7 +154,7 @@ fn run_target_with_prefix_native(
         if i > tx_index {
             break;
         }
-        if skip_deposits && tx_bin.tx_type == 0x7e {
+        if tx_bin.tx_type == 0x7e {
             continue;
         }
         evm.0.ctx.tx = build_op_tx(tx_bin);
@@ -178,7 +174,6 @@ fn run_target_with_prefix_native(
 fn run_target_with_prefix_jit(
     loader: &BinLoader,
     tx_index: usize,
-    skip_deposits: bool,
     functions: Arc<HashMap<B256, RawEvmCompilerFn>>,
 ) -> Duration {
     let chain_id = Some(loader.chain_id());
@@ -195,7 +190,7 @@ fn run_target_with_prefix_jit(
         if i > tx_index {
             break;
         }
-        if skip_deposits && tx_bin.tx_type == 0x7e {
+        if tx_bin.tx_type == 0x7e {
             continue;
         }
         evm.0.ctx.tx = build_op_tx(tx_bin);
@@ -215,7 +210,6 @@ fn run_target_with_prefix_jit(
 fn run_full_block_and_pick_tx(
     loader: &BinLoader,
     tx_index: usize,
-    skip_deposits: bool,
     functions: Option<&Arc<HashMap<B256, RawEvmCompilerFn>>>,
 ) -> Option<Duration> {
     let chain_id = Some(loader.chain_id());
@@ -229,7 +223,7 @@ fn run_full_block_and_pick_tx(
 
     let mut measured = None;
     for (i, tx_bin) in loader.raw_txs().iter().enumerate() {
-        if skip_deposits && tx_bin.tx_type == 0x7e {
+        if tx_bin.tx_type == 0x7e {
             continue;
         }
         evm.0.ctx.tx = build_op_tx(tx_bin);
@@ -251,7 +245,6 @@ fn run_full_block_and_pick_tx(
 fn run_full_block_target_only_timer(
     loader: &BinLoader,
     tx_index: usize,
-    skip_deposits: bool,
     functions: Option<&Arc<HashMap<B256, RawEvmCompilerFn>>>,
 ) -> Option<Duration> {
     let chain_id = Some(loader.chain_id());
@@ -265,7 +258,7 @@ fn run_full_block_target_only_timer(
 
     let mut measured = None;
     for (i, tx_bin) in loader.raw_txs().iter().enumerate() {
-        if skip_deposits && tx_bin.tx_type == 0x7e {
+        if tx_bin.tx_type == 0x7e {
             continue;
         }
         evm.0.ctx.tx = build_op_tx(tx_bin);
@@ -308,6 +301,11 @@ fn main() {
     );
 
     let tx_bin = &loader.raw_txs()[args.tx_index];
+    assert!(
+        tx_bin.tx_type != 0x7e,
+        "tx_index {} is an OP deposit; BinLoader applies deposits untimed, so it cannot be measured",
+        args.tx_index
+    );
 
     println!("=== single_tx_bench ===");
     println!("block: {}", args.block);
@@ -319,7 +317,6 @@ fn main() {
         tx_bin.to.map(|a| format!("0x{}", hex::encode(a))).unwrap_or_else(|| "CREATE".to_string())
     );
     println!("gas_limit: {}", tx_bin.gas_limit);
-    println!("skip_deposits: {}", args.skip_deposits);
     println!("calldata_len: {}", tx_bin.data.len());
     if tx_bin.data.len() >= 4 {
         println!("selector: 0x{}", hex::encode(&tx_bin.data[..4]));
@@ -346,7 +343,7 @@ fn main() {
     }
 
     println!("\n[1/3] Build pre-tx snapshot...");
-    let pre_snapshot = snapshot_before_tx(&loader, args.tx_index, args.skip_deposits)
+    let pre_snapshot = snapshot_before_tx(&loader, args.tx_index)
         .expect("build pre-tx snapshot");
 
     println!("[2/3] Collect accessed accounts/slots from one native run...");
@@ -403,31 +400,23 @@ fn main() {
     println!("speedup:       {:.3}x (native/jit)", speedup);
     println!("delta:         {:+.3}µs (jit - native)", delta_us);
 
-    if args.skip_deposits && tx_bin.tx_type == 0x7e {
-        println!("\n=== Prefix-Aligned Result (full-block context) ===");
-        println!("skipped: target tx is deposit (0x7e) and filtered by --skip-deposits");
-        return;
-    }
-
     // Prefix-aligned measurement: replay from block start each round and time only target tx.
     for _ in 0..args.warmup {
-        let _ = run_target_with_prefix_native(&loader, args.tx_index, args.skip_deposits);
+        let _ = run_target_with_prefix_native(&loader, args.tx_index);
         let _ = run_target_with_prefix_jit(
             &loader,
             args.tx_index,
-            args.skip_deposits,
             compiled.functions.clone(),
         );
     }
     let prefix_native_samples: Vec<Duration> = (0..args.rounds)
-        .map(|_| run_target_with_prefix_native(&loader, args.tx_index, args.skip_deposits))
+        .map(|_| run_target_with_prefix_native(&loader, args.tx_index))
         .collect();
     let prefix_jit_samples: Vec<Duration> = (0..args.rounds)
         .map(|_| {
             run_target_with_prefix_jit(
                 &loader,
                 args.tx_index,
-                args.skip_deposits,
                 compiled.functions.clone(),
             )
         })
@@ -446,11 +435,10 @@ fn main() {
 
     // Classify-style measurement: in each round, run full native block then full JIT block.
     for _ in 0..args.warmup {
-        let _ = run_full_block_and_pick_tx(&loader, args.tx_index, args.skip_deposits, None);
+        let _ = run_full_block_and_pick_tx(&loader, args.tx_index, None);
         let _ = run_full_block_and_pick_tx(
             &loader,
             args.tx_index,
-            args.skip_deposits,
             Some(&compiled.functions),
         );
     }
@@ -458,14 +446,13 @@ fn main() {
     let mut classify_jit_samples = Vec::with_capacity(args.rounds);
     for _ in 0..args.rounds {
         if let Some(n) =
-            run_full_block_and_pick_tx(&loader, args.tx_index, args.skip_deposits, None)
+            run_full_block_and_pick_tx(&loader, args.tx_index, None)
         {
             classify_native_samples.push(n);
         }
         if let Some(j) = run_full_block_and_pick_tx(
             &loader,
             args.tx_index,
-            args.skip_deposits,
             Some(&compiled.functions),
         ) {
             classify_jit_samples.push(j);
@@ -488,10 +475,9 @@ fn main() {
         let _ = run_full_block_and_pick_tx(
             &loader,
             args.tx_index,
-            args.skip_deposits,
             Some(&compiled.functions),
         );
-        let _ = run_full_block_and_pick_tx(&loader, args.tx_index, args.skip_deposits, None);
+        let _ = run_full_block_and_pick_tx(&loader, args.tx_index, None);
     }
     let mut classify_rev_jit_samples = Vec::with_capacity(args.rounds);
     let mut classify_rev_native_samples = Vec::with_capacity(args.rounds);
@@ -499,13 +485,12 @@ fn main() {
         if let Some(j) = run_full_block_and_pick_tx(
             &loader,
             args.tx_index,
-            args.skip_deposits,
             Some(&compiled.functions),
         ) {
             classify_rev_jit_samples.push(j);
         }
         if let Some(n) =
-            run_full_block_and_pick_tx(&loader, args.tx_index, args.skip_deposits, None)
+            run_full_block_and_pick_tx(&loader, args.tx_index, None)
         {
             classify_rev_native_samples.push(n);
         }
@@ -524,11 +509,10 @@ fn main() {
 
     // Control: full-block replay with paired rounds, but only target tx is timed.
     for _ in 0..args.warmup {
-        let _ = run_full_block_target_only_timer(&loader, args.tx_index, args.skip_deposits, None);
+        let _ = run_full_block_target_only_timer(&loader, args.tx_index, None);
         let _ = run_full_block_target_only_timer(
             &loader,
             args.tx_index,
-            args.skip_deposits,
             Some(&compiled.functions),
         );
     }
@@ -536,14 +520,13 @@ fn main() {
     let mut target_only_jit = Vec::with_capacity(args.rounds);
     for _ in 0..args.rounds {
         if let Some(n) =
-            run_full_block_target_only_timer(&loader, args.tx_index, args.skip_deposits, None)
+            run_full_block_target_only_timer(&loader, args.tx_index, None)
         {
             target_only_native.push(n);
         }
         if let Some(j) = run_full_block_target_only_timer(
             &loader,
             args.tx_index,
-            args.skip_deposits,
             Some(&compiled.functions),
         ) {
             target_only_jit.push(j);

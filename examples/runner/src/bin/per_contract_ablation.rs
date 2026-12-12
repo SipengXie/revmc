@@ -1010,13 +1010,7 @@ fn main() {
             targets_in_block.len()
         );
 
-        let loader = match BinLoader::new(bench_dir, block_num) {
-            Ok(l) => l,
-            Err(e) => {
-                eprintln!("    WARN: skip block {block_num}: {e}");
-                continue;
-            }
-        };
+        let loader = BinLoader::new(bench_dir, block_num).unwrap_or_else(|e| panic!("block {block_num}: {e}"));
 
         // Load JIT from skeleton-aware cache (zero compilation)
         let all_codes: HashMap<B256, _> = loader

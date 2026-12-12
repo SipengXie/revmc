@@ -1068,9 +1068,9 @@ fn report_state_diff(block: u64, a: &EvmState, b: &EvmState) {
     }
 }
 
-/// Run every transaction of the block on a fresh EVM over the block's
-/// snapshot (deposits skipped, as in the other block drivers) and return the
-/// per-transaction results plus the block's final state.
+/// Run every non-deposit transaction of the block on a fresh EVM over the
+/// block's pre-state (BinLoader has applied the deposits) and return the
+/// per-transaction results (None for deposits) plus the block's final state.
 fn run_block(
     loader: &BinLoader,
     mut run_tx: impl FnMut(&mut BenchEvm) -> TxOutcome,
@@ -1219,7 +1219,8 @@ fn main() {
         let (online, online_state) = run_block(&loader, |evm| {
             rt.tx_hit_compiling = false;
             rt.tx_hit_family_compiling = false;
-            // run_block skips deposits, so count positions from the tx list.
+            // run_block passes only non-deposit transactions, so count
+            // positions from the tx list.
             while loader.raw_txs()[tx_index].tx_type == 0x7e {
                 tx_index += 1;
             }

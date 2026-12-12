@@ -359,9 +359,8 @@ pub fn run_family_exec(
         return (empty(), empty(), empty());
     }
     // Walk the candidates: rebuilding pre-tx state replays the block prefix
-    // and can fail on a given block (e.g. an OP deposit whose mint the
-    // uniform EVM handler does not apply). Any member's tx is an equally
-    // valid representative, so fall through to the next one.
+    // and can fail on a given block. Any member's tx is an equally valid
+    // representative, so fall through to the next one.
     let mut chosen: Option<(BinLoader, usize, _)> = None;
     for &(bn, ti) in rep_candidates {
         let loader = match BinLoader::new(bench_dir, bn) {
@@ -382,7 +381,7 @@ pub fn run_family_exec(
                 continue;
             }
         }
-        match snapshot_before_tx(&loader, ti, false) {
+        match snapshot_before_tx(&loader, ti) {
             Ok(s) => {
                 chosen = Some((loader, ti, s));
                 break;

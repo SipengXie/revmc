@@ -25,17 +25,19 @@ fn main() {
     let mut census: HashMap<String, u64> = HashMap::new();
     let mut h = Plain;
     for bn in start..start + count {
-        let Ok(loader) = BinLoader::new(Path::new(dir), bn) else { continue };
+        let loader = BinLoader::new(Path::new(dir), bn).unwrap_or_else(|e| panic!("block {bn}: {e}"));
+        // BinLoader executed the deposits under OP deposit rules.
+        for &(ok, _) in loader.deposit_outcomes() {
+            *census.entry(format!("deposit:{}", if ok { "success" } else { "failure" })).or_default() += 1;
+        }
         let mut evm = make_evm(&loader);
-        for tx in loader.raw_txs() {
-            let is_dep = tx.tx_type == 0x7e;
+        for tx in &loader.raw_txs()[loader.deposit_count()..] {
             evm.0.ctx.tx = build_op_tx(tx);
-            let pre = if is_dep { "deposit:" } else { "" };
             let key = match h.run(&mut evm) {
-                Ok(ExecutionResult::Success { .. }) => format!("{pre}success"),
-                Ok(ExecutionResult::Revert { .. }) => format!("{pre}revert"),
-                Ok(ExecutionResult::Halt { reason, .. }) => format!("{pre}halt:{reason:?}"),
-                Err(e) => format!("{pre}error:{}", format!("{e:?}").chars().take(40).collect::<String>()),
+                Ok(ExecutionResult::Success { .. }) => "success".to_string(),
+                Ok(ExecutionResult::Revert { .. }) => "revert".to_string(),
+                Ok(ExecutionResult::Halt { reason, .. }) => format!("halt:{reason:?}"),
+                Err(e) => format!("error:{}", format!("{e:?}").chars().take(40).collect::<String>()),
             };
             *census.entry(key).or_default() += 1;
         }

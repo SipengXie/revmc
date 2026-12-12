@@ -47,7 +47,7 @@ fn main() {
     let mut handler = PlainInterp;
 
     for block in args.start_block..args.start_block + args.block_count {
-        let Ok(loader) = BinLoader::new(&bench_dir, block) else { continue };
+        let loader = BinLoader::new(&bench_dir, block).unwrap_or_else(|e| panic!("block {block}: {e}"));
         let mut evm = make_evm(&loader);
         for (i, tx_bin) in loader.raw_txs().iter().enumerate() {
             if tx_bin.tx_type == 0x7e {

@@ -10,6 +10,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
+use op_revm::handler::OpHandler;
 use op_revm::transaction::OpTransaction;
 use op_revm::{DefaultOp, OpEvm, OpHaltReason, OpSpecId, OpTransactionError};
 use revm::{
@@ -21,7 +22,8 @@ use revm::{
     context_interface::result::{EVMError, ExecutionResult},
     context_interface::JournalTr,
     database::{CacheDB, EmptyDB},
-    handler::{EvmTr, FrameResult, Handler, ItemOrResult},
+    handler::{EthFrame, EvmTr, FrameResult, Handler, ItemOrResult},
+    interpreter::interpreter::EthInterpreter,
     primitives::{hardfork::SpecId, Address, Bytes, HashMap as RevmHashMap, TxKind, B256, U256},
     state::AccountInfo,
     DatabaseCommit,
@@ -219,12 +221,19 @@ impl TxBin {
 // ── BinLoader ───────────────────────────────────────────────────────────────
 
 pub struct BinLoader {
+    /// State before the block, as exported (before its deposits).
     pub snapshot: CacheSnapshot,
     pub block_bin: BlockBin,
     block_env: BlockEnv,
     chain_id: u64,
     /// Hashes of the 256 blocks before this one, for BLOCKHASH.
     block_hashes: Vec<(u64, B256)>,
+    /// Number of OP deposits; they lead the block.
+    deposit_count: usize,
+    /// (success, gas used) of each deposit.
+    deposit_outcomes: Vec<(bool, u64)>,
+    /// State after the deposits, which the other transactions start from.
+    pre_state: CacheDB<EmptyDB>,
 }
 
 /// The fields of `blocks_json/<n>.json` (the exporter's saved
@@ -389,7 +398,55 @@ impl BinLoader {
             })
             .collect::<Result<Vec<_>, String>>()?;
 
-        Ok(Self { snapshot, block_bin, block_env, chain_id, block_hashes })
+        let deposit_count = block_bin.txs.iter().take_while(|tx| tx.tx_type == 0x7e).count();
+        if let Some(i) = block_bin.txs[deposit_count..].iter().position(|tx| tx.tx_type == 0x7e) {
+            return Err(format!(
+                "block {block_number}: deposit at position {} follows a non-deposit transaction",
+                deposit_count + i
+            ));
+        }
+        let mut loader = Self {
+            snapshot,
+            block_bin,
+            block_env,
+            chain_id,
+            block_hashes,
+            deposit_count,
+            deposit_outcomes: Vec::new(),
+            pre_state: CacheDB::new(EmptyDB::new()),
+        };
+        loader.pre_state = loader.snapshot_db();
+        loader.apply_deposits()?;
+        Ok(loader)
+    }
+
+    /// Executes the block's OP deposits on the exported state under OP deposit
+    /// rules (mint credited, no fee, no nonce check) and keeps the result as
+    /// the state the other transactions start from. The first deposit writes
+    /// the L1 fee parameters into the L1Block contract, which later
+    /// transactions read. The drivers time and compile only the other
+    /// transactions; deposits run here, on the interpreter, outside both.
+    fn apply_deposits(&mut self) -> Result<(), String> {
+        if self.deposit_count == 0 {
+            return Ok(());
+        }
+        let db = std::mem::replace(&mut self.pre_state, CacheDB::new(EmptyDB::new()));
+        let mut evm = evm_over(self, db, ());
+        let mut handler = OpHandler::<_, BenchError, EthFrame<EthInterpreter>>::new();
+        let mut outcomes = Vec::with_capacity(self.deposit_count);
+        for (i, tx) in self.block_bin.txs[..self.deposit_count].iter().enumerate() {
+            evm.0.ctx.tx = build_op_tx(tx);
+            let result = handler
+                .run(&mut evm)
+                .map_err(|e| format!("block {}: deposit {i}: {e:?}", self.block_number()))?;
+            outcomes.push(extract_gas(&result));
+        }
+        let state = evm.0.ctx.journaled_state.finalize();
+        let mut db = std::mem::replace(&mut evm.0.ctx.journaled_state.database, CacheDB::new(EmptyDB::new()));
+        db.commit(state);
+        self.pre_state = db;
+        self.deposit_outcomes = outcomes;
+        Ok(())
     }
 
     /// The block's environment from its mainnet header.
@@ -426,7 +483,23 @@ impl BinLoader {
         &self.snapshot.codes
     }
 
+    /// Number of OP deposits at the start of the block.
+    pub fn deposit_count(&self) -> usize {
+        self.deposit_count
+    }
+
+    /// (success, gas used) of each deposit, in block order.
+    pub fn deposit_outcomes(&self) -> &[(bool, u64)] {
+        &self.deposit_outcomes
+    }
+
+    /// The state the block's non-deposit transactions start from: the
+    /// exported state with the block's deposits applied.
     pub fn build_cache_db(&self) -> CacheDB<EmptyDB> {
+        self.pre_state.clone()
+    }
+
+    fn snapshot_db(&self) -> CacheDB<EmptyDB> {
         let mut db = CacheDB::new(EmptyDB::new());
         for (addr, acc) in &self.snapshot.accounts {
             if let Some(info) = &acc.info {
@@ -619,20 +692,16 @@ pub fn run_jit_or_native(
 // ── Single-tx snapshot helpers ──────────────────────────────────────────────
 
 /// Replay txs `[0..tx_index)` on the block's pre-state using `NativeHandler` to
-/// reconstruct the exact database state right before `tx_index`.
-/// `skip_deposits` matches the benchmark-script convention (skip tx_type 0x7e).
-pub fn snapshot_before_tx(
-    loader: &BinLoader,
-    tx_index: usize,
-    skip_deposits: bool,
-) -> Result<CacheDB<EmptyDB>, String> {
+/// reconstruct the exact database state right before `tx_index`. The
+/// loader's pre-state already holds the block's deposits.
+pub fn snapshot_before_tx(loader: &BinLoader, tx_index: usize) -> Result<CacheDB<EmptyDB>, String> {
     let mut evm = make_evm(loader);
 
     for (i, tx_bin) in loader.raw_txs().iter().enumerate() {
         if i == tx_index {
             break;
         }
-        if skip_deposits && tx_bin.tx_type == 0x7e {
+        if tx_bin.tx_type == 0x7e {
             continue;
         }
         evm.0.ctx.tx = build_op_tx(tx_bin);
@@ -840,6 +909,25 @@ mod tests {
             super::BinLoader::new(std::path::Path::new("/home/ubuntu/sipeng/bench_data_base"), 38014076).unwrap();
         assert!(loader.raw_txs().iter().all(|t| t.tx_type == 0x7e));
         assert_eq!(loader.chain_id(), 8453);
+        assert_eq!(loader.deposit_count(), loader.tx_count());
+    }
+
+    #[test]
+    fn loader_applies_deposits_as_on_mainnet() {
+        use revm::primitives::{address, U256};
+        let dir = std::path::Path::new("/home/ubuntu/sipeng/bench_data_base");
+        // Mainnet receipt of 38004930 tx 0, the L1-info deposit: status 1, gasUsed 46,156.
+        let loader = super::BinLoader::new(dir, 38004930).unwrap();
+        assert_eq!(loader.deposit_count(), 1);
+        assert_eq!(loader.deposit_outcomes(), &[(true, 46_156)]);
+        // 38006750 opens an L1 epoch: its L1-info deposit stores the new L1 base
+        // fee in slot 1 of the L1Block contract (0x09a981a6 before, 0x09acc53d after).
+        let loader = super::BinLoader::new(dir, 38006750).unwrap();
+        let l1_block = address!("0x4200000000000000000000000000000000000015");
+        let slot = U256::from(1);
+        assert_eq!(loader.snapshot.accounts[&l1_block].storage[&slot], U256::from(0x09a9_81a6u64));
+        let db = loader.build_cache_db();
+        assert_eq!(db.cache.accounts[&l1_block].storage[&slot], U256::from(0x09ac_c53du64));
     }
 
     #[test]

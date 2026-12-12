@@ -17,7 +17,7 @@ fn main() {
     let count: u64 = a[3].parse().unwrap();
     let (mut tc, mut tr, mut ta, mut nb) = (0usize, 0usize, 0usize, 0usize);
     for bn in start..start + count {
-        let Ok(l) = BinLoader::new(Path::new(dir), bn) else { continue };
+        let l = BinLoader::new(Path::new(dir), bn).unwrap_or_else(|e| panic!("block {bn}: {e}"));
         let referenced: HashSet<B256> = l
             .snapshot
             .accounts

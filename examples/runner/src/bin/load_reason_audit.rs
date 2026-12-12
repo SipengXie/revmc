@@ -123,7 +123,7 @@ fn main() {
     let mut blocks = 0u64;
 
     for bn in args.start_block..args.start_block + args.block_count {
-        let Ok(loader) = BinLoader::new(bench_dir, bn) else { continue };
+        let loader = BinLoader::new(bench_dir, bn).unwrap_or_else(|e| panic!("block {bn}: {e}"));
         // address -> code hash, from this block's pre-state
         let code_of: HashMap<Address, B256> = loader
             .snapshot
