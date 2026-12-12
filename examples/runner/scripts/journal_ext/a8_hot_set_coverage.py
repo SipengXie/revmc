@@ -203,11 +203,12 @@ def main():
     def native_time(h, frm):
         return sum(v for b, v in tE[h].items() if b >= frm)
 
-    def coverage(system, mode):
+    def coverage(system, mode, ph_set=None):
+        ph_set = hot_ph if ph_set is None else ph_set
         per_win = collections.defaultdict(float)
         for h, bs in tE.items():
             if system == "per_hash":
-                if h in hot_ph:
+                if h in ph_set:
                     frm = S
                 elif mode == "A" and arrival[h] >= S and h in ms_ph:
                     frm = arrival[h] + delay(ms_ph[h])
@@ -234,6 +235,29 @@ def main():
                 "per_window": {w: per_win[w] / winT[w] for w in windows}}
 
     cov = {f"{s}_{m}": coverage(s, m) for s in ("per_hash", "skelot") for m in ("A", "B")}
+
+    # Per-hash AOT at SkelOT's offline budget: the same number of compiled
+    # units, and the same compile seconds (units ranked by time over T).
+    ranked = [h for h, v in sorted(tT.items(), key=lambda kv: (-kv[1], kv[0])) if v > 0]
+    unit_ms = lambda u: ms_fam[u[1]] if u[0] == "fam" else ms_ph[u[1]]
+    sk_budget_s = sum(unit_ms(u) for u in hot_sk) / 1e3
+    ph_by_units = set(ranked[:len(hot_sk)])
+    ph_by_secs, acc = set(), 0.0
+    for h in ranked:
+        if h not in ms_ph:
+            continue
+        if (acc + ms_ph[h]) / 1e3 > sk_budget_s:
+            break
+        acc += ms_ph[h]
+        ph_by_secs.add(h)
+    equal_budget = {
+        "skelot_units": len(hot_sk), "skelot_offline_seconds": sk_budget_s,
+        "per_hash_offline_seconds_at_75": sum(ms_ph[h] for h in hot_ph) / 1e3,
+        "per_hash_same_units": {m: coverage("per_hash", m, ph_by_units)["E"] for m in ("A", "B")},
+        "per_hash_same_seconds": {"units": len(ph_by_secs),
+                                  **{m: coverage("per_hash", m, ph_by_secs)["E"] for m in ("A", "B")}},
+    }
+    new_share = sum(sum(tE[h].values()) for h in tE if arrival[h] >= S) / totE
 
     # New code hashes executed in E.
     new_exec = [h for h in tE if arrival[h] >= S]
@@ -289,6 +313,8 @@ def main():
                             "skelot_loss_against_per_hash_mode_A": lossA / totE,
                             "first_k_blocks_after_arrival": horizon},
         "coverage": cov, "compile_work_E": work,
+        "equal_budget": equal_budget, "time_share_of_E_all_new": new_share,
+        "compile_cores_busy_E": {k: v["seconds"] / (HALF * BLOCK_MS / 1e3) for k, v in work.items()},
     }
     json.dump(out, open(a.out, "w"), indent=1)
 
@@ -303,6 +329,14 @@ def main():
     for k, c in cov.items():
         print(f"  {k:12} {100*c['E']:6.2f}%   " + " ".join(f"{100*c['per_window'][w]:6.2f}" for w in windows))
     print("compile work over E:", {k: (v["compiles"], round(v["seconds"], 1)) for k, v in work.items()})
+    print(f"all new code hashes carry {100*new_share:.2f}% of E; compile cores kept busy over E: "
+          + ", ".join(f"{k} {v['seconds'] / (HALF * BLOCK_MS / 1e3):.2f}" for k, v in work.items()))
+    eb = equal_budget
+    print(f"equal offline budget: SkelOT {eb['skelot_units']} units, {eb['skelot_offline_seconds']:.0f} s "
+          f"(per-hash at 75%: {eb['per_hash_offline_seconds_at_75']:.0f} s); per-hash with the same units covers "
+          f"A {100*eb['per_hash_same_units']['A']:.2f}% B {100*eb['per_hash_same_units']['B']:.2f}%; "
+          f"with the same seconds ({eb['per_hash_same_seconds']['units']} units) A "
+          f"{100*eb['per_hash_same_seconds']['A']:.2f}% B {100*eb['per_hash_same_seconds']['B']:.2f}%")
 
 
 if __name__ == "__main__":
