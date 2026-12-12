@@ -1529,3 +1529,27 @@ tiny 5) measured.
   tags; the ablation re-reads its sidecar without provenance filtering
   (which is how the 82 rows came from two runs); `--skeleton-mode` defaults
   disagree across drivers (emse in 3, current in 6).
+
+## Addendum 20: OP deposits applied before the measured transactions (journal extension, 2026-12-12)
+
+**Decision (user, 2026-12-12).** The journal extension's execution
+experiments follow mainnet. `BinLoader` executes each Base block's leading
+deposits under `op_revm`'s `OpHandler` (mint credited, no fee, no nonce
+check) on the exported pre-state and gives every driver the resulting state
+(revmc `cebfc619`). Deposits are not timed, not counted in transaction,
+success or gas totals, and never compiled or admitted online. Measured
+transactions keep the uniform Ethereum handler of Addendum 17, which now
+governs non-deposit transactions only. Ethereum and BSC have no deposits.
+
+**Why.** The exporter's prestate is taken before the block's deposits.
+Without the L1-info deposit the L1Block contract keeps the previous epoch's
+L1 base fee; in the five Base 10K blocks that open an L1 epoch, one
+transaction compares that fee with its call value and took a different
+branch than on mainnet.
+
+**Result.** With skelot-revm `eb8450c` (init code analysed without the
+stripped-suffix jump mask), the Base 10K replay matches mainnet receipts in
+status and gasUsed on all 3,510,205 non-deposit and 10,118 deposit
+transactions, and interpreter, per-hash and SkelOT agree on every
+transaction. Reproduction and the earlier divergences: skelot-paper
+`.planning/findings.md`, entry of 2026-12-12.
