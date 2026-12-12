@@ -479,7 +479,6 @@ fn main() {
     let mut per_hash_wall_ns: HashMap<B256, u128> = HashMap::new();
     let mut skeleton_wall_ns: HashMap<B256, u128> = HashMap::new();
     let mut blocks_measured = 0usize;
-    let mut blocks_skipped = 0usize;
     let mut correctness_blocks_rejected = 0usize;
     let mut correctness_tx_mismatches = 0u64;
 
@@ -509,13 +508,7 @@ fn main() {
     let mut int_arm = ArmStats::default();
 
     for (bi, &block) in block_numbers.iter().enumerate() {
-        let loader = match BinLoader::new(bench_dir, block) {
-            Ok(l) => l,
-            Err(_) => {
-                blocks_skipped += 1;
-                continue;
-            }
-        };
+        let loader = BinLoader::new(bench_dir, block).unwrap_or_else(|e| panic!("block {block}: {e}"));
         let chain_id = Some(loader.chain_id());
 
         // Correctness check: only run when comparing both modes; for single-mode
@@ -722,7 +715,7 @@ fn main() {
     }
 
     eprintln!("MEASUREMENT_PHASE_END only_mode={}", cli.only_mode);
-    println!("\n  {blocks_measured} blocks measured, {blocks_skipped} skipped (unreadable)");
+    println!("\n  {blocks_measured} blocks measured");
 
     // [JUMP-HIT]: jumps the metadata mask rejected that vanilla semantics
     // would have accepted. Only interpreter-executed frames consult the
@@ -984,7 +977,6 @@ fn main() {
             mode: mode.to_string(),
             exec_wall_seconds: arm.exec_wall_s,
             blocks_replayed: blocks_measured,
-            blocks_skipped_unreadable: blocks_skipped,
             tx_count: arm.tx_count,
             success_count: arm.success_count,
             total_gas: arm.total_gas,

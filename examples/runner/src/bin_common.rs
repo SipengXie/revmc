@@ -282,6 +282,38 @@ fn corpus_block_hashes(bench_dir: &Path) -> Arc<HashMap<u64, B256>> {
         .clone()
 }
 
+/// Chain id of a corpus: the first one a transaction carries, in block order,
+/// read once per directory. Blocks holding only OP deposits carry none.
+fn corpus_chain_id(bench_dir: &Path) -> u64 {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<std::path::PathBuf, u64>>> =
+        std::sync::OnceLock::new();
+    let mut cache = CACHE.get_or_init(Default::default).lock().unwrap();
+    *cache.entry(bench_dir.to_path_buf()).or_insert_with(|| {
+        let dir = bench_dir.join("blocks_json");
+        let mut blocks: Vec<u64> = std::fs::read_dir(&dir)
+            .unwrap_or_else(|e| panic!("read {dir:?}: {e}"))
+            .map(|entry| {
+                let name = entry.unwrap_or_else(|e| panic!("read {dir:?}: {e}")).file_name();
+                name.to_str()
+                    .and_then(|n| n.strip_suffix(".json"))
+                    .and_then(|n| n.parse().ok())
+                    .unwrap_or_else(|| panic!("{dir:?}: unexpected entry {name:?}"))
+            })
+            .collect();
+        blocks.sort_unstable();
+        blocks
+            .into_iter()
+            .find_map(|b| {
+                let path = dir.join(format!("{b}.json"));
+                let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("read {path:?}: {e}"));
+                let json: BlockJson =
+                    serde_json::from_slice(&bytes).unwrap_or_else(|e| panic!("parse {path:?}: {e}"));
+                json.transactions.iter().find_map(|tx| tx.chain_id.as_deref().map(hex_u64))
+            })
+            .unwrap_or_else(|| panic!("{dir:?}: no transaction carries a chain id"))
+    })
+}
+
 impl BinLoader {
     pub fn new(bench_dir: &Path, block_number: u64) -> Result<Self, String> {
         let states_path = bench_dir.join(format!("states/{block_number}.bin"));
@@ -331,11 +363,10 @@ impl BinLoader {
             tx.authorization_list = j.authorization_list;
             tx.blob_hashes = j.blob_versioned_hashes;
         }
-        let chain_id = block_bin
-            .txs
-            .iter()
-            .find_map(|tx| tx.chain_id)
-            .ok_or_else(|| format!("block {block_number}: no transaction carries a chain id"))?;
+        let chain_id = corpus_chain_id(bench_dir);
+        if let Some(other) = block_bin.txs.iter().filter_map(|tx| tx.chain_id).find(|&id| id != chain_id) {
+            return Err(format!("block {block_number}: chain id {other} differs from the corpus chain id {chain_id}"));
+        }
         let block_env = BlockEnv {
             number: U256::from(block_number),
             beneficiary: json.miner,
@@ -366,8 +397,7 @@ impl BinLoader {
         self.block_env.clone()
     }
 
-    /// Chain id of the block's transactions (the first one that has one;
-    /// OP deposits carry none).
+    /// Chain id of the corpus; every transaction that carries one agrees.
     pub fn chain_id(&self) -> u64 {
         self.chain_id
     }
@@ -802,6 +832,14 @@ mod tests {
         assert!(type4.iter().all(|t| !t.authorization_list.is_empty()));
         let db = loader.build_cache_db();
         assert_eq!(db.cache.block_hashes.len(), 256);
+    }
+
+    #[test]
+    fn loader_takes_deposit_only_blocks_chain_id_from_the_corpus() {
+        let loader =
+            super::BinLoader::new(std::path::Path::new("/home/ubuntu/sipeng/bench_data_base"), 38014076).unwrap();
+        assert!(loader.raw_txs().iter().all(|t| t.tx_type == 0x7e));
+        assert_eq!(loader.chain_id(), 8453);
     }
 
     #[test]

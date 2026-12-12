@@ -93,7 +93,6 @@ pub struct ModeReport {
     /// construction excluded), measured-rounds only.
     pub exec_wall_seconds: f64,
     pub blocks_replayed: usize,
-    pub blocks_skipped_unreadable: usize,
     /// Replay totals from round 0 (success flag / gas per tx summed).
     pub tx_count: u64,
     pub success_count: u64,
